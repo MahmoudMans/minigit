@@ -1,6 +1,20 @@
 [package]
 name = "minigit"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "100% FOSS, offline Git implementation in Rust verified bidirectionally against real git"
 
 [dependencies]
+flate2 = "1"
+sha1 = "0.10"
+hex = "0.4"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+walkdir = "2"
+tempfile = "3"
+globset = "0.4"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"

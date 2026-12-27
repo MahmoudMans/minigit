@@ -1,0 +1,45 @@
+# `minigit` Progress Tracker
+
+## M1 — Repo Discovery & Loose Object Store
+
+- [ ] `M1.1` `feat(repo): add error types, .git discovery, init, and git identity/date resolution`
+- [ ] `M1.2` `feat(objects): implement Oid, blob, commit, tag, and atomic loose object store`
+- [ ] `M1.3` `feat(tree): implement binary tree codec with virtual trailing-slash sorting and tests`
+- [ ] `M1.4` `feat(plumbing): add hash-object, cat-file, ls-tree, write-tree, and commit-tree CLI`
+
+## M2 — Binary Index v2, Ignore, Staging & Status
+
+- [ ] `M2.1` `feat(index): implement binary index v2 codec, 1..=8 NUL padding, extension skip, and lockfile`
+- [ ] `M2.2` `feat(ignore): implement root and nested .gitignore matcher`
+- [ ] `M2.3` `feat(porcelain): implement add, rm, commit, and status with git interop tests`
+
+## M3 — Refs, Revparse, Log, Branch, Tag & Checkout
+
+- [ ] `M3.1` `feat(refs): implement HEAD, loose refs, packed-refs fallback, and atomic ref locks`
+- [ ] `M3.2` `feat(revparse): implement HEAD~N, ^, tag peeling, and abbreviated SHA-1 resolver`
+- [ ] `M3.3` `feat(history): implement log (--oneline, --graph), branch (-d/-D), and tag (-a)`
+- [ ] `M3.4` `feat(checkout): implement safe checkout with dirty-tree guard and empty dir pruning`
+
+## M4 — Myers Diff Engine & Unified Formatter
+
+- [ ] `M4.1` `feat(diff): implement Myers O(ND) shortest edit script over byte slices with fast paths`
+- [ ] `M4.2` `feat(diff): implement unified formatter, binary check, diff CLI, and tests/myers_diff.rs`
+
+## M5 — 3-Way Merge Engine & Conflict Resolution
+
+- [ ] `M5.1` `feat(merge): implement commit DAG LCA merge-base finder`
+- [ ] `M5.2` `feat(merge): implement line-level 3-way merge and standard Git conflict markers`
+- [ ] `M5.3` `feat(merge): implement merge command, index stages 1-3, and MERGE_HEAD commit flow`
+
+## M6 — Packfile Reader & Delta Reconstruction
+
+- [ ] `M6.1` `feat(pack): implement .idx v2 reader with fanout search, prefix lookup, and 64-bit offsets`
+- [ ] `M6.2` `feat(pack): implement binary delta reconstructor with 64 KiB copy rule and tests/pack_delta.rs`
+- [ ] `M6.3` `feat(pack): implement .pack v2 reader with OFS_DELTA/REF_DELTA chains and LRU cache`
+- [ ] `M6.4` `feat(pack): wire packfiles into ObjectStore, add verify-pack, and verify git gc --aggressive`
+
+## M7 — Packfile Writer (gc), Full Interop Suite & Polish
+
+- [ ] `M7.1` `feat(pack): implement .pack/.idx v2 writer with CRC32 and optional OFS_DELTA encoder`
+- [ ] `M7.2` `feat(gc): implement minigit gc with reachability walk and loose object/ref pruning`
+- [ ] `M7.3` `test(interop): implement full bidirectional tests/git_interop.rs and README.md polish`

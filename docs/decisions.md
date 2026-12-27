@@ -1,0 +1,16 @@
+# Engineering Decisions
+
+Concise log of pragmatic defaults for details not pinned in `SPEC.md`.
+
+| ID | Topic | Decision |
+| --- | --- | --- |
+| D01 | Exit codes | `0` on success; `1` on operational/Git errors (including merge conflicts and dirty-tree checkout guards); `2` on CLI usage errors (via `clap`). |
+| D02 | Identity & date resolution | Order: `GIT_AUTHOR_*` / `GIT_COMMITTER_*` env vars (including `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE`) -> `.git/config` `[user]` -> `~/.gitconfig` `[user]` -> return error if name or email is missing. Accepted date formats: `<unix> <±HHMM>`, `@<unix> [±HHMM]`, ISO-8601/RFC3339; otherwise current UTC system clock. |
+| D03 | Default timezone offset | Use `+0000` when falling back to the system clock (no external timezone crate). Preserve parsed `±HHMM` offsets verbatim. |
+| D04 | Racy-git threshold | Re-hash a working tree file against the index OID whenever `file_mtime_sec >= index_mtime_sec` (same-second or newer) or any cached stat field differs. |
+| D05 | Delta limits & caching | Maximum recursive delta chain depth is `64`. Pack reader LRU base-object cache capacity is `256` entries. |
+| D06 | IEEE CRC32 | Reuse `flate2::Crc` for `.idx` v2 checksums instead of adding an extra CRC crate. |
+| D07 | Crate layout | Expose library modules from `src/lib.rs` for unit and integration testing; keep `src/main.rs` as a thin CLI entrypoint. |
+| D08 | File modes | Track only `100644` (regular), `100755` (executable), `120000` (symlink), and `40000` (tree directory — never `040000`). |
+| D09 | Index v2 extensions | Skip unknown optional extensions whose 4-byte signature starts with an ASCII uppercase byte (`A`–`Z`); fail cleanly on unknown lowercase-initial required extensions or truncated length fields. |
+| D10 | Abbreviated OIDs | Minimum prefix length is `4` lowercase hex characters. Search both loose objects and packfiles; fail cleanly on ambiguous prefixes. |
