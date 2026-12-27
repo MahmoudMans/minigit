@@ -79,6 +79,15 @@ pub enum Command {
         #[arg(short = 'm')]
         message: String,
     },
+    /// Validate packed Git archive files
+    #[command(name = "verify-pack")]
+    VerifyPack {
+        /// Show the list of objects contained in the pack
+        #[arg(short = 'v')]
+        verbose: bool,
+        /// Path to .idx or .pack file
+        path: PathBuf,
+    },
     /// Add file contents to the index
     Add {
         /// Files or directories to stage
@@ -197,6 +206,7 @@ pub fn run(cli: Cli) -> Result<()> {
             parents,
             message,
         } => plumbing::commit_tree(&cwd, &tree, &parents, &message),
+        Command::VerifyPack { verbose, path } => plumbing::verify_pack(&cwd, &path, verbose),
         Command::Add { paths } => porcelain::cmd_add(&cwd, &paths),
         Command::Rm { cached, paths } => porcelain::cmd_rm(&cwd, cached, &paths),
         Command::Commit { message } => porcelain::cmd_commit(&cwd, message.as_deref()),

@@ -36,7 +36,7 @@
 - [x] `M6.1` `feat(pack): implement .idx v2 reader with fanout search, prefix lookup, and 64-bit offsets` — Added zero-panic `PackIndex` (`\xfftOc`, v2, monotonic fanout, binary search, prefix scan, 64-bit extended offsets, dual SHA-1 verification).
 - [x] `M6.2` `feat(pack): implement binary delta reconstructor with 64 KiB copy rule and tests/pack_delta.rs` — Added zero-panic `apply_delta` (`size == 0 => 0x10000`, rejects `cmd == 0`), `OFS_DELTA` varint codec, and `tests/pack_delta.rs`.
 - [x] `M6.3` `feat(pack): implement .pack v2 reader with OFS_DELTA/REF_DELTA chains and LRU cache` — Added zero-panic `PackFile` (exact zlib consumption, `OFS_DELTA`/`REF_DELTA`, depth limit 64, 256-entry LRU cache, CRC32 check) and `tests/pack_reader_interop.rs`.
-- [ ] `M6.4` `feat(pack): wire packfiles into ObjectStore, add verify-pack, and verify git gc --aggressive`
+- [x] `M6.4` `feat(pack): wire packfiles into ObjectStore, add verify-pack, and verify git gc --aggressive` — Added `PackSet`, lazy packfile fallback & prefix search in `ObjectStore`, `verify-pack <path> [-v]`, and full `git gc --aggressive --prune=now` reverse-interop CLI checks.
 
 ## M7 — Packfile Writer (gc), Full Interop Suite & Polish
 

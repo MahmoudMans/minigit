@@ -189,3 +189,49 @@ pub fn normalize_commit_message(msg: &str) -> String {
         format!("{msg}\n")
     }
 }
+
+pub fn verify_pack(cwd: &Path, path: &Path, verbose: bool) -> Result<()> {
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let pack = crate::pack::PackFile::open(&full)?;
+    let entries = pack.verify()?;
+    if verbose {
+        let mut chain_counts: std::collections::BTreeMap<usize, usize> =
+            std::collections::BTreeMap::new();
+        for e in &entries {
+            if e.depth > 0 {
+                *chain_counts.entry(e.depth).or_insert(0) += 1;
+                let base_hex = e.base_oid.map(|o| o.to_hex()).unwrap_or_default();
+                println!(
+                    "{} {:<6} {} {} {} {} {}",
+                    e.oid.to_hex(),
+                    e.kind.as_str(),
+                    e.size,
+                    e.size_in_pack,
+                    e.offset,
+                    e.depth,
+                    base_hex
+                );
+            } else {
+                println!(
+                    "{} {:<6} {} {} {}",
+                    e.oid.to_hex(),
+                    e.kind.as_str(),
+                    e.size,
+                    e.size_in_pack,
+                    e.offset
+                );
+            }
+        }
+        let non_delta = entries.iter().filter(|e| e.depth == 0).count();
+        println!("non delta: {non_delta} objects");
+        for (depth, count) in chain_counts {
+            println!("chain length = {depth}: {count} objects");
+        }
+        println!("{}: ok", pack.pack_path().display());
+    }
+    Ok(())
+}

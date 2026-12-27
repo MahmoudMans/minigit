@@ -1,5 +1,6 @@
 use crate::error::{MiniGitError, Result};
 use crate::objects::{ObjectKind, Oid, RawObject};
+use crate::pack::PackSet;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -7,17 +8,44 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tempfile::NamedTempFile;
 
-/// Git loose object store rooted at `.git/objects`.
+/// Git object store rooted at `.git/objects`, transparently reading loose objects
+/// and falling back to `.git/objects/pack/*.{idx,pack}` packfiles.
 #[derive(Debug, Clone)]
 pub struct ObjectStore {
     objects_dir: PathBuf,
+    packs: Arc<Mutex<Option<PackSet>>>,
 }
 
 impl ObjectStore {
     pub fn new(objects_dir: PathBuf) -> Self {
-        Self { objects_dir }
+        Self {
+            objects_dir,
+            packs: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn invalidate_packs(&self) {
+        if let Ok(mut guard) = self.packs.lock() {
+            *guard = None;
+        }
+    }
+
+    fn with_packs<R>(&self, f: impl FnOnce(&PackSet) -> Result<R>) -> Result<R> {
+        let mut guard = self
+            .packs
+            .lock()
+            .map_err(|_| MiniGitError::CorruptPack("pack cache lock poisoned".into()))?;
+        if guard.is_none() {
+            let loaded = PackSet::load(&self.objects_dir.join("pack"))?;
+            *guard = Some(loaded);
+        }
+        match guard.as_ref() {
+            Some(ps) => f(ps),
+            None => f(&PackSet::default()),
+        }
     }
 
     pub fn objects_dir(&self) -> &Path {
@@ -67,16 +95,22 @@ impl ObjectStore {
     }
 
     pub fn exists(&self, oid: Oid) -> bool {
-        self.loose_path(oid).is_file()
+        if self.loose_path(oid).is_file() {
+            return true;
+        }
+        self.with_packs(|ps| Ok(ps.contains(oid))).unwrap_or(false)
     }
 
-    /// Read and validate an object from the loose store (verifies header length and SHA-1).
+    /// Read and validate an object from the loose store, falling back to packfiles.
     pub fn read_object(&self, oid: Oid) -> Result<RawObject> {
         let path = self.loose_path(oid);
         let compressed = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(MiniGitError::ObjectNotFound(oid.to_hex()));
+                return match self.with_packs(|ps| ps.read_object(oid))? {
+                    Some(obj) => Ok(obj),
+                    None => Err(MiniGitError::ObjectNotFound(oid.to_hex())),
+                };
             }
             Err(e) => return Err(MiniGitError::Io(e)),
         };
@@ -130,7 +164,17 @@ impl ObjectStore {
         Ok(oids.into_iter().collect())
     }
 
-    /// Resolve a full 40-hex OID or a unique abbreviated prefix (`>= 4` hex characters).
+    /// List all OIDs present in either loose storage or packfiles.
+    pub fn list_all_oids(&self) -> Result<Vec<Oid>> {
+        let mut all: BTreeSet<Oid> = self.list_loose_oids()?.into_iter().collect();
+        for oid in self.with_packs(|ps| Ok(ps.list_oids()))? {
+            all.insert(oid);
+        }
+        Ok(all.into_iter().collect())
+    }
+
+    /// Resolve a full 40-hex OID or a unique abbreviated prefix (`>= 4` hex characters)
+    /// across both loose objects and packfiles.
     pub fn resolve_prefix(&self, prefix: &str) -> Result<Oid> {
         let lower = prefix.to_ascii_lowercase();
         if lower.len() < 4
@@ -169,6 +213,10 @@ impl ObjectStore {
                     }
                 }
             }
+        }
+
+        for oid in self.with_packs(|ps| Ok(ps.find_by_prefix(&lower)))? {
+            matches.insert(oid);
         }
 
         match matches.len() {
