@@ -67,6 +67,15 @@ pub fn apply_delta(source: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
                     source.len()
                 ))
             })?;
+            if target
+                .len()
+                .checked_add(size)
+                .is_none_or(|n| n > expected_target)
+            {
+                return Err(MiniGitError::CorruptDelta(
+                    "delta copy exceeds declared target size".into(),
+                ));
+            }
             target.extend_from_slice(chunk);
         } else {
             let lit_len = usize::from(cmd);
@@ -76,6 +85,15 @@ pub fn apply_delta(source: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
             let lit = delta
                 .get(pos..end)
                 .ok_or_else(|| MiniGitError::CorruptDelta("truncated insert literal".into()))?;
+            if target
+                .len()
+                .checked_add(lit_len)
+                .is_none_or(|n| n > expected_target)
+            {
+                return Err(MiniGitError::CorruptDelta(
+                    "delta insert exceeds declared target size".into(),
+                ));
+            }
             target.extend_from_slice(lit);
             pos = end;
         }
@@ -112,7 +130,7 @@ pub fn decode_ofs_delta_varint(data: &[u8], start: usize) -> Result<(u64, usize)
             .ok_or_else(|| MiniGitError::CorruptPack("OFS_DELTA offset overflow".into()))?;
         val = val
             .checked_add(1)
-            .and_then(|v| v.checked_shl(7))
+            .and_then(|v| v.checked_mul(1 << 7))
             .map(|v| v | u64::from(b & 0x7F))
             .ok_or_else(|| MiniGitError::CorruptPack("OFS_DELTA varint overflow".into()))?;
     }
@@ -142,10 +160,10 @@ fn decode_le_varint(data: &[u8], pos: &mut usize) -> Result<u64> {
             return Err(MiniGitError::CorruptDelta("varint overflow".into()));
         }
         let low = u64::from(b & 0x7F);
-        let shifted = low
-            .checked_shl(shift)
-            .ok_or_else(|| MiniGitError::CorruptDelta("varint shift overflow".into()))?;
-        val |= shifted;
+        if low > (u64::MAX >> shift) {
+            return Err(MiniGitError::CorruptDelta("varint overflow".into()));
+        }
+        val |= low << shift;
         if b & 0x80 == 0 {
             return Ok(val);
         }

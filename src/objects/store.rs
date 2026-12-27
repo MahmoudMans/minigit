@@ -101,17 +101,24 @@ impl ObjectStore {
         self.with_packs(|ps| Ok(ps.contains(oid))).unwrap_or(false)
     }
 
-    /// Read and validate an object from the loose store, falling back to packfiles.
+    /// Read and validate an object from the loose store, falling back to packfiles
+    /// (including cross-pack and loose `REF_DELTA` base resolution).
     pub fn read_object(&self, oid: Oid) -> Result<RawObject> {
+        if let Some(obj) = self.read_loose_only(oid)? {
+            return Ok(obj);
+        }
+        let loose_fn = |base_oid: Oid| self.read_loose_only(base_oid);
+        match self.with_packs(|ps| ps.read_object_with_loose(oid, Some(&loose_fn)))? {
+            Some(obj) => Ok(obj),
+            None => Err(MiniGitError::ObjectNotFound(oid.to_hex())),
+        }
+    }
+
+    fn read_loose_only(&self, oid: Oid) -> Result<Option<RawObject>> {
         let path = self.loose_path(oid);
         let compressed = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return match self.with_packs(|ps| ps.read_object(oid))? {
-                    Some(obj) => Ok(obj),
-                    None => Err(MiniGitError::ObjectNotFound(oid.to_hex())),
-                };
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(MiniGitError::Io(e)),
         };
 
@@ -123,7 +130,7 @@ impl ObjectStore {
                 oid: oid.to_hex(),
                 reason: format!("zlib decompression failed: {e}"),
             })?;
-        RawObject::parse_framed(&data, Some(oid))
+        Ok(Some(RawObject::parse_framed(&data, Some(oid))?))
     }
 
     /// List all valid loose object OIDs currently stored under `.git/objects/??/*`.

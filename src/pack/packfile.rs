@@ -3,7 +3,7 @@ use crate::objects::{ObjectKind, Oid, RawObject};
 use crate::pack::delta::{apply_delta, decode_ofs_delta_varint};
 use crate::pack::idx::PackIndex;
 use flate2::{Crc, Decompress, FlushDecompress, Status};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -191,10 +191,28 @@ impl PackFile {
     }
 
     pub fn read_object(&self, oid: Oid) -> Result<Option<RawObject>> {
+        self.read_object_with_fallback(oid, None)
+    }
+
+    pub fn read_object_with_fallback(
+        &self,
+        oid: Oid,
+        fallback: Option<&dyn Fn(Oid) -> Result<Option<RawObject>>>,
+    ) -> Result<Option<RawObject>> {
         let Some(entry) = self.idx.lookup(oid) else {
             return Ok(None);
         };
-        let (raw, _, _, _) = self.decode_at_offset(entry.offset, 0)?;
+        let mut visiting = Vec::new();
+        let (raw, _, _, _) =
+            self.decode_at_offset(entry.offset, 0, &mut visiting, fallback, None)?;
+        let actual = raw.oid();
+        if actual != oid {
+            return Err(MiniGitError::CorruptPack(format!(
+                "reconstructed OID mismatch (idx {}, computed {})",
+                oid.to_hex(),
+                actual.to_hex()
+            )));
+        }
         Ok(Some(raw))
     }
 
@@ -202,23 +220,27 @@ impl PackFile {
         self.idx.find_by_prefix(prefix)
     }
 
-    /// Fully verify pack/idx trailers, per-entry CRC32 checksums, zlib streams, delta chains,
-    /// and reconstructed SHA-1 OIDs.
+    /// Fully verify pack/idx trailers, per-entry CRC32 checksums, contiguous entry coverage,
+    /// zlib streams, delta chains, and reconstructed SHA-1 OIDs.
     pub fn verify(&self) -> Result<Vec<VerifyEntry>> {
-        // Compute exact `size_in_pack` by sorting entry offsets ascending.
-        let mut sorted_offsets: Vec<u64> = self.idx.entries().iter().map(|e| e.offset).collect();
-        sorted_offsets.sort_unstable();
         let pack_body_end = self.data.len().saturating_sub(PACK_TRAILER_LEN) as u64;
-        let mut next_offset_map: HashMap<u64, u64> = HashMap::with_capacity(sorted_offsets.len());
-        for i in 0..sorted_offsets.len() {
-            let cur = sorted_offsets[i];
-            let nxt = sorted_offsets.get(i + 1).copied().unwrap_or(pack_body_end);
-            next_offset_map.insert(cur, nxt);
+        if self.idx.is_empty() {
+            if pack_body_end != PACK_HEADER_LEN as u64 {
+                return Err(MiniGitError::CorruptPack(
+                    "empty packfile contains unindexed trailing bytes".into(),
+                ));
+            }
+            return Ok(Vec::new());
         }
 
+        let valid_offsets: HashSet<u64> = self.idx.entries().iter().map(|e| e.offset).collect();
         let mut results = Vec::with_capacity(self.idx.len());
+        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(self.idx.len());
+
         for entry in self.idx.entries() {
-            let (raw, raw_end, depth, base_oid) = self.decode_at_offset(entry.offset, 0)?;
+            let mut visiting = Vec::new();
+            let (raw, raw_end, depth, base_oid) =
+                self.decode_at_offset(entry.offset, 0, &mut visiting, None, Some(&valid_offsets))?;
             let start_u = usize::try_from(entry.offset)
                 .map_err(|_| MiniGitError::CorruptPack("entry offset overflow".into()))?;
             let entry_bytes = self
@@ -245,11 +267,9 @@ impl PackFile {
                 )));
             }
 
-            let end_off = next_offset_map
-                .get(&entry.offset)
-                .copied()
-                .unwrap_or(raw_end as u64);
-            let size_in_pack = end_off.saturating_sub(entry.offset) as usize;
+            let raw_end_u64 = raw_end as u64;
+            let size_in_pack = raw_end_u64.saturating_sub(entry.offset) as usize;
+            spans.push((entry.offset, raw_end_u64));
             results.push(VerifyEntry {
                 oid: entry.oid,
                 kind: raw.kind,
@@ -260,6 +280,29 @@ impl PackFile {
                 base_oid,
             });
         }
+
+        // Verify entries cover [PACK_HEADER_LEN .. pack_body_end) contiguously with no gaps or overlaps.
+        spans.sort_by_key(|s| s.0);
+        let mut cursor = PACK_HEADER_LEN as u64;
+        for (start, end) in spans {
+            if start != cursor {
+                return Err(MiniGitError::CorruptPack(format!(
+                    "non-contiguous pack entry span: expected offset {cursor}, found {start}"
+                )));
+            }
+            if end <= start {
+                return Err(MiniGitError::CorruptPack(format!(
+                    "invalid pack entry span {start}..{end}"
+                )));
+            }
+            cursor = end;
+        }
+        if cursor != pack_body_end {
+            return Err(MiniGitError::CorruptPack(format!(
+                "packfile entries end at {cursor}, expected {pack_body_end}"
+            )));
+        }
+
         results.sort_by_key(|r| r.offset);
         Ok(results)
     }
@@ -268,18 +311,43 @@ impl PackFile {
         &self,
         offset: u64,
         depth: usize,
+        visiting: &mut Vec<u64>,
+        fallback: Option<&dyn Fn(Oid) -> Result<Option<RawObject>>>,
+        valid_offsets: Option<&HashSet<u64>>,
     ) -> Result<(RawObject, usize, usize, Option<Oid>)> {
+        if visiting.contains(&offset) {
+            return Err(MiniGitError::CorruptPack(format!(
+                "cyclic delta chain detected at offset {offset}"
+            )));
+        }
         if depth > MAX_DELTA_DEPTH {
             return Err(MiniGitError::DeltaDepthExceeded(MAX_DELTA_DEPTH));
         }
         if depth > 0 {
             if let Ok(mut guard) = self.cache.lock() {
                 if let Some((hit, own_depth)) = guard.get(offset) {
+                    if depth.saturating_add(own_depth) > MAX_DELTA_DEPTH {
+                        return Err(MiniGitError::DeltaDepthExceeded(MAX_DELTA_DEPTH));
+                    }
                     return Ok((hit, 0, own_depth, None));
                 }
             }
         }
 
+        visiting.push(offset);
+        let res = self.decode_at_offset_inner(offset, depth, visiting, fallback, valid_offsets);
+        visiting.pop();
+        res
+    }
+
+    fn decode_at_offset_inner(
+        &self,
+        offset: u64,
+        depth: usize,
+        visiting: &mut Vec<u64>,
+        fallback: Option<&dyn Fn(Oid) -> Result<Option<RawObject>>>,
+        valid_offsets: Option<&HashSet<u64>>,
+    ) -> Result<(RawObject, usize, usize, Option<Oid>)> {
         let body_end = self
             .data
             .len()
@@ -324,6 +392,13 @@ impl PackFile {
                         "OFS_DELTA base offset points into header".into(),
                     ));
                 }
+                if let Some(offsets) = valid_offsets {
+                    if !offsets.contains(&base_offset) {
+                        return Err(MiniGitError::CorruptPack(format!(
+                            "OFS_DELTA base offset {base_offset} is not an indexed entry"
+                        )));
+                    }
+                }
                 pos = pos
                     .checked_add(used)
                     .ok_or_else(|| MiniGitError::CorruptPack("OFS_DELTA header overflow".into()))?;
@@ -332,11 +407,20 @@ impl PackFile {
                 let end = pos
                     .checked_add(consumed)
                     .ok_or_else(|| MiniGitError::CorruptPack("OFS_DELTA end overflow".into()))?;
-                let (base_raw, _, base_depth, _) = self.decode_at_offset(base_offset, depth + 1)?;
+                let (base_raw, _, base_depth, _) = self.decode_at_offset(
+                    base_offset,
+                    depth + 1,
+                    visiting,
+                    fallback,
+                    valid_offsets,
+                )?;
+                let own_depth = base_depth.saturating_add(1);
+                if own_depth > MAX_DELTA_DEPTH {
+                    return Err(MiniGitError::DeltaDepthExceeded(MAX_DELTA_DEPTH));
+                }
                 let reconstructed = apply_delta(&base_raw.body, &delta_bytes)?;
                 let base_oid = base_raw.oid();
                 let raw = RawObject::new(base_raw.kind, reconstructed);
-                let own_depth = base_depth + 1;
                 if let Ok(mut guard) = self.cache.lock() {
                     guard.insert(offset, raw.clone(), own_depth);
                 }
@@ -357,22 +441,42 @@ impl PackFile {
                 let end = pos
                     .checked_add(consumed)
                     .ok_or_else(|| MiniGitError::CorruptPack("REF_DELTA end overflow".into()))?;
-                let base_entry = self.idx.lookup(base_oid).ok_or_else(|| {
-                    MiniGitError::CorruptPack(format!(
+                let (base_raw, base_depth) = if let Some(base_entry) = self.idx.lookup(base_oid) {
+                    if base_entry.offset == offset {
+                        return Err(MiniGitError::CorruptPack(
+                            "REF_DELTA references itself".into(),
+                        ));
+                    }
+                    let (br, _, bd, _) = self.decode_at_offset(
+                        base_entry.offset,
+                        depth + 1,
+                        visiting,
+                        fallback,
+                        valid_offsets,
+                    )?;
+                    (br, bd)
+                } else if let Some(resolve) = fallback {
+                    match resolve(base_oid)? {
+                        Some(br) => (br, 0),
+                        None => {
+                            return Err(MiniGitError::CorruptPack(format!(
+                                "REF_DELTA base object {} not found",
+                                base_oid.to_hex()
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(MiniGitError::CorruptPack(format!(
                         "REF_DELTA base object {} not found in pack",
                         base_oid.to_hex()
-                    ))
-                })?;
-                if base_entry.offset == offset {
-                    return Err(MiniGitError::CorruptPack(
-                        "REF_DELTA references itself".into(),
-                    ));
+                    )));
+                };
+                let own_depth = base_depth.saturating_add(1);
+                if own_depth > MAX_DELTA_DEPTH {
+                    return Err(MiniGitError::DeltaDepthExceeded(MAX_DELTA_DEPTH));
                 }
-                let (base_raw, _, base_depth, _) =
-                    self.decode_at_offset(base_entry.offset, depth + 1)?;
                 let reconstructed = apply_delta(&base_raw.body, &delta_bytes)?;
                 let raw = RawObject::new(base_raw.kind, reconstructed);
-                let own_depth = base_depth + 1;
                 if let Ok(mut guard) = self.cache.lock() {
                     guard.insert(offset, raw.clone(), own_depth);
                 }
@@ -421,9 +525,13 @@ pub fn parse_entry_header(data: &[u8], start: usize) -> Result<(u8, u64, usize)>
                 "pack entry size varint overflow".into(),
             ));
         }
-        size |= u64::from(b & 0x7F)
-            .checked_shl(shift)
-            .ok_or_else(|| MiniGitError::CorruptPack("pack entry size shift overflow".into()))?;
+        let low = u64::from(b & 0x7F);
+        if low > (u64::MAX >> shift) {
+            return Err(MiniGitError::CorruptPack(
+                "pack entry size varint overflow".into(),
+            ));
+        }
+        size |= low << shift;
         shift += 7;
     }
     Ok((obj_type, size, pos))
@@ -449,7 +557,9 @@ fn inflate_exact(
 
     loop {
         if out.len() == out.capacity() {
-            out.reserve((expected.saturating_sub(out.len())).max(1024));
+            let grow = expected.saturating_sub(out.len()).clamp(64, 1 << 20);
+            out.try_reserve(grow)
+                .map_err(|_| MiniGitError::CorruptPack("zlib buffer allocation failed".into()))?;
         }
         let before_in = decomp.total_in();
         let before_out = decomp.total_out();
@@ -459,6 +569,11 @@ fn inflate_exact(
         let status = decomp
             .decompress_vec(remaining, &mut out, FlushDecompress::None)
             .map_err(|e| MiniGitError::CorruptPack(format!("zlib inflate error: {e}")))?;
+        if out.len() > expected {
+            return Err(MiniGitError::CorruptPack(
+                "inflated size exceeds declared entry size".into(),
+            ));
+        }
         let delta_in = (decomp.total_in() - before_in) as usize;
         let delta_out = (decomp.total_out() - before_out) as usize;
         in_pos = in_pos
@@ -483,7 +598,9 @@ fn inflate_exact(
             out.len()
         )));
     }
-    Ok((out, decomp.total_in() as usize))
+    let consumed = usize::try_from(decomp.total_in())
+        .map_err(|_| MiniGitError::CorruptPack("zlib consumed byte count overflow".into()))?;
+    Ok((out, consumed))
 }
 
 fn read_be_u32(buf: &[u8], offset: usize) -> Result<u32> {

@@ -52,8 +52,48 @@ impl PackSet {
     }
 
     pub fn read_object(&self, oid: Oid) -> Result<Option<RawObject>> {
-        for pack in &self.packs {
-            if let Some(obj) = pack.read_object(oid)? {
+        self.read_object_with_loose(oid, None)
+    }
+
+    /// Read an object across packs, allowing `REF_DELTA` bases to resolve from other packs
+    /// or from an optional loose-object reader closure.
+    pub fn read_object_with_loose(
+        &self,
+        oid: Oid,
+        loose: Option<&dyn Fn(Oid) -> Result<Option<RawObject>>>,
+    ) -> Result<Option<RawObject>> {
+        self.read_object_inner(oid, loose, 0)
+    }
+
+    fn read_object_inner(
+        &self,
+        oid: Oid,
+        loose: Option<&dyn Fn(Oid) -> Result<Option<RawObject>>>,
+        depth: usize,
+    ) -> Result<Option<RawObject>> {
+        if depth > MAX_DELTA_DEPTH {
+            return Err(crate::error::MiniGitError::DeltaDepthExceeded(
+                MAX_DELTA_DEPTH,
+            ));
+        }
+        for (i, pack) in self.packs.iter().enumerate() {
+            if !pack.contains(oid) {
+                continue;
+            }
+            let fallback = |base_oid: Oid| -> Result<Option<RawObject>> {
+                if let Some(loose_fn) = loose {
+                    if let Some(obj) = loose_fn(base_oid)? {
+                        return Ok(Some(obj));
+                    }
+                }
+                for (j, other) in self.packs.iter().enumerate() {
+                    if j != i && other.contains(base_oid) {
+                        return self.read_object_inner(base_oid, loose, depth + 1);
+                    }
+                }
+                Ok(None)
+            };
+            if let Some(obj) = pack.read_object_with_fallback(oid, Some(&fallback))? {
                 return Ok(Some(obj));
             }
         }

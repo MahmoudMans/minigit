@@ -77,7 +77,7 @@ impl PackWriter {
             // Optionally search the sliding window for a worthwhile OFS_DELTA encoding.
             let mut chosen_delta: Option<(u64, Vec<u8>, usize)> = None;
             if aggressive_delta && !raw.body.is_empty() {
-                let threshold = (raw.body.len() * 3) / 4; // require >= 25% savings
+                let threshold = (raw.body.len() / 4) * 3; // require >= 25% savings
                 let mut best_len = threshold;
                 for &(base_i, base_offset, base_depth) in windows[kind_slot].iter().rev() {
                     if base_depth >= MAX_WRITE_DELTA_DEPTH {
@@ -144,9 +144,15 @@ impl PackWriter {
         let pack_path = pack_dir.join(format!("{stem}.pack"));
         let idx_path = pack_dir.join(format!("{stem}.idx"));
 
-        // Write `.pack` atomically first, then `.idx`.
+        // Write `.pack` atomically first, then `.idx`; clean up orphan `.pack` on `.idx` error.
+        let pack_existed = pack_path.exists();
         write_atomic_in_dir(pack_dir, &pack_path, &pack_bytes)?;
-        write_atomic_in_dir(pack_dir, &idx_path, &idx_bytes)?;
+        if let Err(err) = write_atomic_in_dir(pack_dir, &idx_path, &idx_bytes) {
+            if !pack_existed {
+                let _ = fs::remove_file(&pack_path);
+            }
+            return Err(err);
+        }
 
         Ok(WrittenPack {
             pack_sha1,
