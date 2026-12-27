@@ -5,6 +5,7 @@ pub mod ignore;
 pub mod index;
 pub mod merge;
 pub mod objects;
+pub mod pack;
 pub mod refs;
 pub mod repo;
 pub mod revparse;

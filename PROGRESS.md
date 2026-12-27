@@ -33,7 +33,7 @@
 
 ## M6 — Packfile Reader & Delta Reconstruction
 
-- [ ] `M6.1` `feat(pack): implement .idx v2 reader with fanout search, prefix lookup, and 64-bit offsets`
+- [x] `M6.1` `feat(pack): implement .idx v2 reader with fanout search, prefix lookup, and 64-bit offsets` — Added zero-panic `PackIndex` (`\xfftOc`, v2, monotonic fanout, binary search, prefix scan, 64-bit extended offsets, dual SHA-1 verification).
 - [ ] `M6.2` `feat(pack): implement binary delta reconstructor with 64 KiB copy rule and tests/pack_delta.rs`
 - [ ] `M6.3` `feat(pack): implement .pack v2 reader with OFS_DELTA/REF_DELTA chains and LRU cache`
 - [ ] `M6.4` `feat(pack): wire packfiles into ObjectStore, add verify-pack, and verify git gc --aggressive`
