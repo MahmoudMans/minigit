@@ -46,7 +46,7 @@ pub fn cat_file(
     }
     let repo = Repository::discover(cwd)?;
     let store = ObjectStore::new(repo.objects_dir());
-    let oid = store.resolve_prefix(rev)?;
+    let oid = crate::revparse::revparse(&repo, &store, rev)?;
     let raw = store.read_object(oid)?;
 
     if show_type {
@@ -78,18 +78,8 @@ pub fn cat_file(
 pub fn ls_tree(cwd: &Path, rev: &str, recursive: bool) -> Result<()> {
     let repo = Repository::discover(cwd)?;
     let store = ObjectStore::new(repo.objects_dir());
-    let oid = store.resolve_prefix(rev)?;
-    let raw = store.read_object(oid)?;
-    let tree_oid = match raw.kind {
-        ObjectKind::Tree => oid,
-        ObjectKind::Commit => Commit::parse(&raw.body)?.tree,
-        other => {
-            return Err(MiniGitError::InvalidTree(format!(
-                "object {} is {other}, not a tree or commit",
-                oid.to_hex()
-            )));
-        }
-    };
+    let oid = crate::revparse::revparse(&repo, &store, rev)?;
+    let tree_oid = crate::revparse::peel_to_tree(&store, oid)?;
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
