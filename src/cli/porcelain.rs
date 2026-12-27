@@ -250,10 +250,15 @@ pub fn cmd_rm(cwd: &Path, cached: bool, paths: &[PathBuf]) -> Result<()> {
         // Pre-flight check ALL matched paths before deleting any file from disk.
         for p in &removed_paths {
             let Some(entry) = index.find_stage0(p) else {
-                return Err(MiniGitError::InvalidPath {
-                    path: PathBuf::from(p),
-                    reason: "cannot remove unmerged entry without --cached".into(),
-                });
+                // Allow `minigit rm <path>` on unmerged entries (UD/DU/UU/AA) to resolve conflict.
+                let full = repo.worktree().join(p);
+                if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir()) {
+                    return Err(MiniGitError::InvalidPath {
+                        path: PathBuf::from(p),
+                        reason: "tracked file was replaced by a directory".into(),
+                    });
+                }
+                continue;
             };
             let entry_mode = entry.tree_mode()?;
             if let Some((h_mode, h_oid)) = head_map.get(p) {
@@ -912,6 +917,36 @@ pub fn cmd_tag(
     Ok(())
 }
 
+/// Return `Some(reason)` if replacing directory `full` (repo-relative `dir_rel`) with a file
+/// would overwrite an untracked file or an untracked/empty directory not fully emptied by `deleted_paths`.
+pub(crate) fn check_dir_cleanly_removable(
+    repo: &Repository,
+    full: &Path,
+    dir_rel: &str,
+    deleted_paths: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    for entry in walkdir::WalkDir::new(full).follow_links(false) {
+        let entry = entry.map_err(|e| MiniGitError::Io(e.into()))?;
+        if entry.file_type().is_dir() {
+            let d_rel = if entry.path() == full {
+                dir_rel.to_string()
+            } else {
+                repo.rel_path(entry.path())?
+            };
+            let prefix = format!("{d_rel}/");
+            if !deleted_paths.iter().any(|p| p.starts_with(&prefix)) {
+                return Ok(Some(format!("untracked directory '{d_rel}'")));
+            }
+            continue;
+        }
+        let rel = repo.rel_path(entry.path())?;
+        if !deleted_paths.contains(&rel) {
+            return Ok(Some(format!("untracked working tree file '{rel}'")));
+        }
+    }
+    Ok(None)
+}
+
 /// Safely replace the working tree and index from `current_tree` to `target_tree`.
 /// Holds `.git/index.lock` across the entire operation and runs strict pre-flight
 /// dirty-tree and untracked-overwrite checks before modifying disk.
@@ -946,6 +981,11 @@ pub fn checkout_tree_safely(
         None => BTreeMap::new(),
     };
     let target_map = flatten_tree(store, target_tree)?;
+    let deleted_paths: BTreeSet<String> = current_map
+        .keys()
+        .filter(|p| !target_map.contains_key(*p))
+        .cloned()
+        .collect();
 
     // Pre-flight check for untracked file / directory collisions before touching disk.
     for path in target_map.keys() {
@@ -955,19 +995,13 @@ pub fn checkout_tree_safely(
         let full = repo.worktree().join(path);
         if let Ok(meta) = fs::symlink_metadata(&full) {
             if meta.file_type().is_dir() {
-                // Allow clean dir -> file transition iff every non-dir descendant is tracked
-                // in `current_map` and absent from `target_map` (so Step 1 removes & prunes it).
-                for entry in walkdir::WalkDir::new(&full).follow_links(false) {
-                    let entry = entry.map_err(|e| MiniGitError::Io(e.into()))?;
-                    if entry.file_type().is_dir() {
-                        continue;
-                    }
-                    let rel = repo.rel_path(entry.path())?;
-                    if !current_map.contains_key(&rel) || target_map.contains_key(&rel) {
-                        return Err(MiniGitError::CheckoutAborted(format!(
-                            "untracked working tree file '{rel}' would be overwritten by checkout"
-                        )));
-                    }
+                // Allow clean dir -> file transition iff every descendant file AND dir is emptied by deletions.
+                if let Some(reason) =
+                    check_dir_cleanly_removable(repo, &full, path, &deleted_paths)?
+                {
+                    return Err(MiniGitError::CheckoutAborted(format!(
+                        "{reason} would be overwritten by checkout"
+                    )));
                 }
             } else {
                 return Err(MiniGitError::CheckoutAborted(format!(
@@ -1092,7 +1126,9 @@ pub fn cmd_checkout(cwd: &Path, new_branch: Option<&str>, target: Option<&str>) 
     // Support `minigit checkout -b <new>` on an unborn repository.
     if let (Some(branch), None, None) = (new_branch, target, current_head_oid) {
         let ref_name = format!("refs/heads/{branch}");
-        refs.write_head_symbolic(&ref_name)?;
+        let mut head_lock = refs.lock_head()?;
+        head_lock.commit(format!("ref: {ref_name}\n").as_bytes())?;
+        crate::merge::clear_merge_state(&repo);
         println!("Switched to a new branch '{branch}'");
         return Ok(());
     }
@@ -1123,23 +1159,45 @@ pub fn cmd_checkout(cwd: &Path, new_branch: Option<&str>, target: Option<&str>) 
     let target_commit = crate::revparse::peel_to_commit(&store, target_oid)?;
     let target_tree = crate::revparse::peel_to_tree(&store, target_commit)?;
 
+    // Acquire ref locks BEFORE mutating working tree or index so lock/dir conflicts leave disk clean.
+    let mut branch_lock = if let Some(branch) = new_branch {
+        let ref_name = format!("refs/heads/{branch}");
+        Some(refs.lock_ref(&ref_name)?)
+    } else {
+        None
+    };
+    let mut head_lock = if new_branch.is_none() && target_spec == "HEAD" {
+        None
+    } else {
+        Some(refs.lock_head()?)
+    };
+
     checkout_tree_safely(&repo, &store, current_tree, target_tree)?;
 
     if let Some(branch) = new_branch {
         let ref_name = format!("refs/heads/{branch}");
-        refs.write_ref(&ref_name, target_commit)?;
-        refs.write_head_symbolic(&ref_name)?;
+        if let Some(mut b_lock) = branch_lock.take() {
+            b_lock.commit(format!("{}\n", target_commit.to_hex()).as_bytes())?;
+        }
+        if let Some(mut h_lock) = head_lock.take() {
+            h_lock.commit(format!("ref: {ref_name}\n").as_bytes())?;
+        }
         println!("Switched to a new branch '{branch}'");
     } else if target_spec == "HEAD" {
         // Checking out HEAD preserves symbolic branch HEAD when attached, or stays detached.
         let _ = current_head_sym;
     } else if is_existing_branch {
-        refs.write_head_symbolic(&branch_ref)?;
+        if let Some(mut h_lock) = head_lock.take() {
+            h_lock.commit(format!("ref: {branch_ref}\n").as_bytes())?;
+        }
         println!("Switched to branch '{target_spec}'");
     } else {
-        refs.write_head_detached(target_commit)?;
+        if let Some(mut h_lock) = head_lock.take() {
+            h_lock.commit(format!("{}\n", target_commit.to_hex()).as_bytes())?;
+        }
         println!("HEAD is now at {}", target_commit.short(7));
     }
+    crate::merge::clear_merge_state(&repo);
     Ok(())
 }
 

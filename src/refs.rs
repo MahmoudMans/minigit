@@ -116,6 +116,15 @@ impl RefStore {
         write_ref_file_atomic(&path, format!("{}\n", oid.to_hex()).as_bytes())
     }
 
+    pub fn lock_head(&self) -> Result<RefLock> {
+        RefLock::acquire(&self.git_dir.join("HEAD"))
+    }
+
+    pub fn lock_ref(&self, ref_name: &str) -> Result<RefLock> {
+        validate_ref_name(ref_name)?;
+        RefLock::acquire(&self.git_dir.join(ref_name))
+    }
+
     /// Delete a ref from loose storage and/or `.git/packed-refs`.
     /// Acquires `<ref>.lock` first, updates `packed-refs` under `packed-refs.lock` before
     /// unlinking the loose ref (preventing ref resurrection or lost updates on lock contention).
@@ -364,6 +373,12 @@ pub struct RefLock {
 
 impl RefLock {
     pub fn acquire(dest: &Path) -> Result<Self> {
+        if dest.is_dir() {
+            return Err(MiniGitError::InvalidRef(format!(
+                "'{}' conflicts with an existing directory",
+                dest.display()
+            )));
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }

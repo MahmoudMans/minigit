@@ -78,11 +78,12 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
     let theirs_tree = crate::revparse::peel_to_tree(&store, theirs_commit)?;
 
     if base_commit == ours_commit {
+        let mut ref_lock = match &head_sym {
+            Some(ref_name) => refs.lock_ref(ref_name)?,
+            None => refs.lock_head()?,
+        };
         checkout_tree_safely(&repo, &store, Some(ours_tree), theirs_tree)?;
-        match &head_sym {
-            Some(ref_name) => refs.write_ref(ref_name, theirs_commit)?,
-            None => refs.write_head_detached(theirs_commit)?,
-        }
+        ref_lock.commit(format!("{}\n", theirs_commit.to_hex()).as_bytes())?;
         println!(
             "Fast-forward {}..{}",
             ours_commit.short(7),
@@ -265,17 +266,15 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
         let full = repo.worktree().join(path);
         if let Ok(meta) = fs::symlink_metadata(&full) {
             if meta.file_type().is_dir() {
-                for entry in walkdir::WalkDir::new(&full).follow_links(false) {
-                    let entry = entry.map_err(|e| MiniGitError::Io(e.into()))?;
-                    if entry.file_type().is_dir() {
-                        continue;
-                    }
-                    let rel = repo.rel_path(entry.path())?;
-                    if !deleted_paths.contains(&rel) {
-                        return Err(MiniGitError::MergeError(format!(
-                            "untracked working tree file '{rel}' would be overwritten by merge"
-                        )));
-                    }
+                if let Some(reason) = crate::cli::porcelain::check_dir_cleanly_removable(
+                    &repo,
+                    &full,
+                    path,
+                    &deleted_paths,
+                )? {
+                    return Err(MiniGitError::MergeError(format!(
+                        "{reason} would be overwritten by merge"
+                    )));
                 }
             } else {
                 return Err(MiniGitError::MergeError(format!(
@@ -299,6 +298,16 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
             }
         }
     }
+
+    // Acquire ref lock BEFORE mutating working tree or index on clean 3-way merges.
+    let mut ref_lock = if conflicts.is_empty() {
+        Some(match &head_sym {
+            Some(ref_name) => refs.lock_ref(ref_name)?,
+            None => refs.lock_head()?,
+        })
+    } else {
+        None
+    };
 
     // Execute deletions first (and prune empty dirs), then writes.
     for action in &actions {
@@ -365,9 +374,8 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
         message,
     );
     let commit_oid = store.write_raw(&commit.to_raw())?;
-    match &head_sym {
-        Some(ref_name) => refs.write_ref(ref_name, commit_oid)?,
-        None => refs.write_head_detached(commit_oid)?,
+    if let Some(mut r_lock) = ref_lock.take() {
+        r_lock.commit(format!("{}\n", commit_oid.to_hex()).as_bytes())?;
     }
     println!(
         "Merge made by the 'ort' strategy: {} ({})",
