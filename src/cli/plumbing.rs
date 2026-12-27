@@ -1,0 +1,193 @@
+use crate::error::{MiniGitError, Result};
+use crate::objects::{build_tree_from_flat_entries, Commit, ObjectKind, ObjectStore, Oid, Tree};
+use crate::repo::Repository;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+pub fn hash_object(cwd: &Path, file: &Path, kind_str: &str, write: bool) -> Result<()> {
+    let kind = ObjectKind::parse(kind_str)
+        .map_err(|_| MiniGitError::InvalidArgument(format!("invalid object type '{kind_str}'")))?;
+    let data = if file == Path::new("-") {
+        let mut buf = Vec::new();
+        io::stdin().read_to_end(&mut buf)?;
+        buf
+    } else {
+        let path = if file.is_absolute() {
+            file.to_path_buf()
+        } else {
+            cwd.join(file)
+        };
+        fs::read(path)?
+    };
+
+    let oid = if write {
+        let repo = Repository::discover(cwd)?;
+        let store = ObjectStore::new(repo.objects_dir());
+        store.write_object(kind, &data)?
+    } else {
+        Oid::hash_object(kind, &data)
+    };
+    println!("{}", oid.to_hex());
+    Ok(())
+}
+
+pub fn cat_file(
+    cwd: &Path,
+    rev: &str,
+    pretty: bool,
+    show_type: bool,
+    show_size: bool,
+) -> Result<()> {
+    if !pretty && !show_type && !show_size {
+        return Err(MiniGitError::InvalidArgument(
+            "cat-file requires one of -p, -t, or -s".into(),
+        ));
+    }
+    let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let oid = store.resolve_prefix(rev)?;
+    let raw = store.read_object(oid)?;
+
+    if show_type {
+        println!("{}", raw.kind.as_str());
+    } else if show_size {
+        println!("{}", raw.body.len());
+    } else {
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        if raw.kind == ObjectKind::Tree {
+            let tree = Tree::parse(&raw.body)?;
+            for entry in tree.entries {
+                writeln!(
+                    out,
+                    "{} {} {}\t{}",
+                    entry.mode.as_padded_octal_str(),
+                    entry.mode.object_kind().as_str(),
+                    entry.oid.to_hex(),
+                    entry.name_lossy()
+                )?;
+            }
+        } else {
+            out.write_all(&raw.body)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn ls_tree(cwd: &Path, rev: &str, recursive: bool) -> Result<()> {
+    let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let oid = store.resolve_prefix(rev)?;
+    let raw = store.read_object(oid)?;
+    let tree_oid = match raw.kind {
+        ObjectKind::Tree => oid,
+        ObjectKind::Commit => Commit::parse(&raw.body)?.tree,
+        other => {
+            return Err(MiniGitError::InvalidTree(format!(
+                "object {} is {other}, not a tree or commit",
+                oid.to_hex()
+            )));
+        }
+    };
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    print_tree_entries(&store, tree_oid, "", recursive, &mut out)?;
+    Ok(())
+}
+
+fn print_tree_entries(
+    store: &ObjectStore,
+    tree_oid: Oid,
+    prefix: &str,
+    recursive: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let raw = store.read_object(tree_oid)?;
+    if raw.kind != ObjectKind::Tree {
+        return Err(MiniGitError::InvalidTree(format!(
+            "object {} is {}, expected tree",
+            tree_oid.to_hex(),
+            raw.kind
+        )));
+    }
+    let tree = Tree::parse(&raw.body)?;
+    for entry in tree.entries {
+        let full = if prefix.is_empty() {
+            entry.name_lossy().into_owned()
+        } else {
+            format!("{prefix}/{}", entry.name_lossy())
+        };
+        if recursive && entry.mode.is_dir() {
+            print_tree_entries(store, entry.oid, &full, true, out)?;
+        } else {
+            writeln!(
+                out,
+                "{} {} {}\t{}",
+                entry.mode.as_padded_octal_str(),
+                entry.mode.object_kind().as_str(),
+                entry.oid.to_hex(),
+                full
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn write_tree(cwd: &Path) -> Result<()> {
+    let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let oid = build_tree_from_flat_entries(&store, &[])?;
+    println!("{}", oid.to_hex());
+    Ok(())
+}
+
+pub fn commit_tree(
+    cwd: &Path,
+    tree_rev: &str,
+    parents_rev: &[String],
+    message: &str,
+) -> Result<()> {
+    let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let tree_oid = store.resolve_prefix(tree_rev)?;
+    let tree_raw = store.read_object(tree_oid)?;
+    if tree_raw.kind != ObjectKind::Tree {
+        return Err(MiniGitError::InvalidCommit(format!(
+            "object {} is {}, expected tree",
+            tree_oid.to_hex(),
+            tree_raw.kind
+        )));
+    }
+
+    let mut parents = Vec::with_capacity(parents_rev.len());
+    for p in parents_rev {
+        let p_oid = store.resolve_prefix(p)?;
+        let p_raw = store.read_object(p_oid)?;
+        if p_raw.kind != ObjectKind::Commit {
+            return Err(MiniGitError::InvalidCommit(format!(
+                "parent {} is {}, expected commit",
+                p_oid.to_hex(),
+                p_raw.kind
+            )));
+        }
+        parents.push(p_oid);
+    }
+
+    let author = repo.resolve_author()?;
+    let committer = repo.resolve_committer()?;
+    let msg = normalize_commit_message(message);
+    let commit = Commit::new(tree_oid, parents, author, committer, msg);
+    let oid = store.write_raw(&commit.to_raw())?;
+    println!("{}", oid.to_hex());
+    Ok(())
+}
+
+pub fn normalize_commit_message(msg: &str) -> String {
+    if msg.is_empty() || msg.ends_with('\n') {
+        msg.to_string()
+    } else {
+        format!("{msg}\n")
+    }
+}
