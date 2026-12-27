@@ -215,13 +215,26 @@ pub fn cmd_rm(cwd: &Path, cached: bool, paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_commit(cwd: &Path, message: &str) -> Result<()> {
+pub fn cmd_commit(cwd: &Path, message: Option<&str>) -> Result<()> {
     let repo = Repository::discover(cwd)?;
     let store = ObjectStore::new(repo.objects_dir());
     let index = Index::load(&repo.index_path())?;
     if index.has_unmerged() {
         return Err(MiniGitError::UnmergedEntries);
     }
+
+    let merge_head = crate::merge::read_merge_head(&repo)?;
+    let final_msg = match message {
+        Some(m) => crate::cli::plumbing::normalize_commit_message(m),
+        None => match crate::merge::read_merge_msg(&repo)? {
+            Some(m) => m,
+            None => {
+                return Err(MiniGitError::InvalidArgument(
+                    "commit requires -m <message>".into(),
+                ));
+            }
+        },
+    };
 
     let mut flat = Vec::with_capacity(index.entries.len());
     for entry in &index.entries {
@@ -231,26 +244,35 @@ pub fn cmd_commit(cwd: &Path, message: &str) -> Result<()> {
 
     let refs = RefStore::new(repo.git_dir().to_path_buf());
     let (head_sym, parent_oid) = refs.resolve_head()?;
-    if let Some(parent) = parent_oid {
-        let parent_raw = store.read_object(parent)?;
-        let parent_commit = Commit::parse(&parent_raw.body)?;
-        if parent_commit.tree == tree_oid {
-            return Err(MiniGitError::InvalidCommit(
-                "nothing to commit, working tree clean".into(),
-            ));
+    if merge_head.is_none() {
+        if let Some(parent) = parent_oid {
+            let parent_raw = store.read_object(parent)?;
+            let parent_commit = Commit::parse(&parent_raw.body)?;
+            if parent_commit.tree == tree_oid {
+                return Err(MiniGitError::InvalidCommit(
+                    "nothing to commit, working tree clean".into(),
+                ));
+            }
         }
     }
 
-    let parents = parent_oid.into_iter().collect();
+    let mut parents: Vec<Oid> = parent_oid.into_iter().collect();
+    if let Some(mh) = merge_head {
+        if !parents.contains(&mh) {
+            parents.push(mh);
+        }
+    }
     let author = repo.resolve_author()?;
     let committer = repo.resolve_committer()?;
-    let msg = crate::cli::plumbing::normalize_commit_message(message);
-    let commit = Commit::new(tree_oid, parents, author, committer, msg);
+    let commit = Commit::new(tree_oid, parents, author, committer, final_msg);
     let commit_oid = store.write_raw(&commit.to_raw())?;
 
     match &head_sym {
         Some(ref_name) => refs.write_ref(ref_name, commit_oid)?,
         None => refs.write_head_detached(commit_oid)?,
+    }
+    if merge_head.is_some() {
+        crate::merge::clear_merge_state(&repo);
     }
 
     let branch_label = head_sym

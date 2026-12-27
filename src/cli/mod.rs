@@ -94,9 +94,9 @@ pub enum Command {
     },
     /// Record changes to the repository
     Commit {
-        /// Commit message
+        /// Commit message (optional when finalizing a merge with .git/MERGE_MSG)
         #[arg(short = 'm')]
-        message: String,
+        message: Option<String>,
     },
     /// Show the working tree status
     Status {
@@ -160,6 +160,11 @@ pub enum Command {
         /// Optional revisions (0, 1, or 2)
         revs: Vec<String>,
     },
+    /// Join two development histories together
+    Merge {
+        /// Branch or commit to merge into HEAD
+        branch: String,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -194,7 +199,7 @@ pub fn run(cli: Cli) -> Result<()> {
         } => plumbing::commit_tree(&cwd, &tree, &parents, &message),
         Command::Add { paths } => porcelain::cmd_add(&cwd, &paths),
         Command::Rm { cached, paths } => porcelain::cmd_rm(&cwd, cached, &paths),
-        Command::Commit { message } => porcelain::cmd_commit(&cwd, &message),
+        Command::Commit { message } => porcelain::cmd_commit(&cwd, message.as_deref()),
         Command::Status { short } => porcelain::cmd_status(&cwd, short),
         Command::Log {
             max_count,
@@ -230,5 +235,6 @@ pub fn run(cli: Cli) -> Result<()> {
             porcelain::cmd_checkout(&cwd, new_branch.as_deref(), target.as_deref())
         }
         Command::Diff { staged, revs } => porcelain::cmd_diff(&cwd, staged, &revs),
+        Command::Merge { branch } => crate::merge::cmd_merge(&cwd, &branch),
     }
 }

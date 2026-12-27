@@ -29,7 +29,7 @@
 
 - [x] `M5.1` `feat(merge): implement commit DAG LCA merge-base finder` — Added ancestor-coloring `find_merge_bases`/`find_merge_base` and shared `is_ancestor` with linear/fork/diamond/crisscross/disjoint unit tests.
 - [x] `M5.2` `feat(merge): implement line-level 3-way merge and standard Git conflict markers` — Added Myers-based `merge_bytes` with `<<<<<<< HEAD`/`=======`/`>>>>>>>` markers, convergent edit auto-resolution, binary and trailing-newline handling.
-- [ ] `M5.3` `feat(merge): implement merge command, index stages 1-3, and MERGE_HEAD commit flow`
+- [x] `M5.3` `feat(merge): implement merge command, index stages 1-3, and MERGE_HEAD commit flow` — Added `merge <branch>` (up-to-date, FF, clean 3-way, content/add-add/modify-delete conflicts, stages 1–3, `MERGE_HEAD`/`MERGE_MSG`), `commit` merge flow, and `tests/merge_interop.rs`.
 
 ## M6 — Packfile Reader & Delta Reconstruction
 
