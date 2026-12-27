@@ -15,7 +15,7 @@
 
 ## M3 — Refs, Revparse, Log, Branch, Tag & Checkout
 
-- [ ] `M3.1` `feat(refs): implement HEAD, loose refs, packed-refs fallback, and atomic ref locks`
+- [x] `M3.1` `feat(refs): implement HEAD, loose refs, packed-refs fallback, and atomic ref locks` — Added `RefStore` (symbolic/detached `HEAD`, loose override over `packed-refs`, `<ref>.lock`, `pack_refs` with peeled tags) and `tests/refs_interop.rs`.
 - [ ] `M3.2` `feat(revparse): implement HEAD~N, ^, tag peeling, and abbreviated SHA-1 resolver`
 - [ ] `M3.3` `feat(history): implement log (--oneline, --graph), branch (-d/-D), and tag (-a)`
 - [ ] `M3.4` `feat(checkout): implement safe checkout with dirty-tree guard and empty dir pruning`

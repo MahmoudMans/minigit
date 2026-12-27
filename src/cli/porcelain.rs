@@ -4,7 +4,8 @@ use crate::index::{Index, IndexEntry};
 use crate::objects::{
     build_tree_from_flat_entries, flatten_tree, Commit, ObjectKind, ObjectStore, Oid, TreeMode,
 };
-use crate::repo::{write_file_atomic, Repository};
+use crate::refs::RefStore;
+use crate::repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -228,7 +229,8 @@ pub fn cmd_commit(cwd: &Path, message: &str) -> Result<()> {
     }
     let tree_oid = build_tree_from_flat_entries(&store, &flat)?;
 
-    let (head_sym, parent_oid) = read_head_simple(&repo)?;
+    let refs = RefStore::new(repo.git_dir().to_path_buf());
+    let (head_sym, parent_oid) = refs.resolve_head()?;
     if let Some(parent) = parent_oid {
         let parent_raw = store.read_object(parent)?;
         let parent_commit = Commit::parse(&parent_raw.body)?;
@@ -247,16 +249,8 @@ pub fn cmd_commit(cwd: &Path, message: &str) -> Result<()> {
     let commit_oid = store.write_raw(&commit.to_raw())?;
 
     match &head_sym {
-        Some(ref_name) => {
-            let ref_path = repo.git_dir().join(ref_name);
-            write_file_atomic(&ref_path, format!("{}\n", commit_oid.to_hex()).as_bytes())?;
-        }
-        None => {
-            write_file_atomic(
-                &repo.git_dir().join("HEAD"),
-                format!("{}\n", commit_oid.to_hex()).as_bytes(),
-            )?;
-        }
+        Some(ref_name) => refs.write_ref(ref_name, commit_oid)?,
+        None => refs.write_head_detached(commit_oid)?,
     }
 
     let branch_label = head_sym
@@ -269,25 +263,6 @@ pub fn cmd_commit(cwd: &Path, message: &str) -> Result<()> {
         commit.subject()
     );
     Ok(())
-}
-
-/// Minimal HEAD reader used until `RefStore` lands in M3.1.
-fn read_head_simple(repo: &Repository) -> Result<(Option<String>, Option<Oid>)> {
-    let head_content = fs::read_to_string(repo.git_dir().join("HEAD"))?;
-    let trimmed = head_content.trim();
-    if let Some(target) = trimmed.strip_prefix("ref:") {
-        let ref_name = target.trim().to_string();
-        let ref_path = repo.git_dir().join(&ref_name);
-        let oid = if ref_path.is_file() {
-            let val = fs::read_to_string(ref_path)?;
-            Some(Oid::from_hex(val.trim())?)
-        } else {
-            None
-        };
-        Ok((Some(ref_name), oid))
-    } else {
-        Ok((None, Some(Oid::from_hex(trimmed)?)))
-    }
 }
 
 #[derive(Debug, Default)]
@@ -303,7 +278,8 @@ pub fn compute_status(repo: &Repository) -> Result<StatusReport> {
     let store = ObjectStore::new(repo.objects_dir());
     let index = Index::load(&repo.index_path())?;
     let ignore = GitIgnore::load_from_worktree(repo.worktree())?;
-    let (head_sym, head_oid) = read_head_simple(repo)?;
+    let refs = RefStore::new(repo.git_dir().to_path_buf());
+    let (head_sym, head_oid) = refs.resolve_head()?;
 
     let branch = match &head_sym {
         Some(r) => r.strip_prefix("refs/heads/").unwrap_or(r).to_string(),
