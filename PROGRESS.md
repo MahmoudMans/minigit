@@ -4,7 +4,7 @@
 
 - [x] `M1.1` `feat(repo): add error types, .git discovery, init, and git identity/date resolution` — Added `MiniGitError`, `Repository::{init,discover,rel_path}`, Git INI config parser, and identity/date resolution with `git fsck` test.
 - [x] `M1.2` `feat(objects): implement Oid, blob, commit, tag, and atomic loose object store` — Added `Oid`, `ObjectKind`, `RawObject`, `Blob`, `Commit`, `Tag`, and atomic `ObjectStore` with real-`git` interop test.
-- [ ] `M1.3` `feat(tree): implement binary tree codec with virtual trailing-slash sorting and tests`
+- [x] `M1.3` `feat(tree): implement binary tree codec with virtual trailing-slash sorting and tests` — Added `TreeMode`, `TreeEntry`, `Tree`, `cmp_tree_entries` (strict weak order with virtual `/`), recursive tree builder/flattener, and `tests/tree_sorting.rs`.
 - [ ] `M1.4` `feat(plumbing): add hash-object, cat-file, ls-tree, write-tree, and commit-tree CLI`
 
 ## M2 — Binary Index v2, Ignore, Staging & Status

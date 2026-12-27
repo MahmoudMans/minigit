@@ -3,12 +3,16 @@ pub mod commit;
 pub mod oid;
 pub mod store;
 pub mod tag;
+pub mod tree;
 
 pub use blob::Blob;
 pub use commit::Commit;
 pub use oid::Oid;
 pub use store::ObjectStore;
 pub use tag::Tag;
+pub use tree::{
+    build_tree_from_flat_entries, cmp_tree_entries, flatten_tree, Tree, TreeEntry, TreeMode,
+};
 
 use crate::error::{MiniGitError, Result};
 use std::fmt;
