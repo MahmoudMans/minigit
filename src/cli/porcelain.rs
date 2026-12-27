@@ -1020,6 +1020,133 @@ pub fn cmd_diff(cwd: &Path, staged: bool, revs: &[String]) -> Result<()> {
     Ok(())
 }
 
+pub fn cmd_gc(cwd: &Path, aggressive_delta: bool, prune_refs: bool) -> Result<()> {
+    use crate::objects::{Tag, Tree};
+    use crate::pack::PackWriter;
+    use std::collections::HashSet;
+
+    let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let refs = RefStore::new(repo.git_dir().to_path_buf());
+
+    // Collect reachability roots: HEAD, all refs, MERGE_HEAD, and index entries.
+    let mut stack: Vec<Oid> = Vec::new();
+    let (_, head_oid) = refs.resolve_head()?;
+    if let Some(h) = head_oid {
+        stack.push(h);
+    }
+    for oid in refs.list_all_refs()?.into_values() {
+        stack.push(oid);
+    }
+    if let Some(mh) = crate::merge::read_merge_head(&repo)? {
+        stack.push(mh);
+    }
+    let index = Index::load(&repo.index_path())?;
+    for entry in &index.entries {
+        stack.push(entry.oid);
+    }
+
+    let mut visited: HashSet<Oid> = HashSet::new();
+    let mut collected = Vec::new();
+
+    while let Some(oid) = stack.pop() {
+        if !visited.insert(oid) {
+            continue;
+        }
+        let raw = store.read_object(oid)?;
+        match raw.kind {
+            ObjectKind::Blob => {}
+            ObjectKind::Tree => {
+                let tree = Tree::parse(&raw.body)?;
+                for entry in tree.entries {
+                    stack.push(entry.oid);
+                }
+            }
+            ObjectKind::Commit => {
+                let commit = Commit::parse(&raw.body)?;
+                stack.push(commit.tree);
+                for parent in commit.parents {
+                    stack.push(parent);
+                }
+            }
+            ObjectKind::Tag => {
+                let tag = Tag::parse(&raw.body)?;
+                stack.push(tag.object);
+            }
+        }
+        collected.push((oid, raw));
+    }
+
+    if collected.is_empty() {
+        if prune_refs {
+            let _ = refs.pack_refs(&store)?;
+        }
+        println!("Nothing to pack.");
+        return Ok(());
+    }
+
+    let pack_dir = repo.objects_dir().join("pack");
+    fs::create_dir_all(&pack_dir)?;
+    let existing_pack_files: Vec<PathBuf> = fs::read_dir(&pack_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("pack") | Some("idx")
+            )
+        })
+        .collect();
+
+    let written = PackWriter::write_pack(&pack_dir, &collected, aggressive_delta)?;
+
+    // Remove superseded old pack/idx files.
+    for old in existing_pack_files {
+        if old != written.pack_path && old != written.idx_path {
+            let _ = fs::remove_file(old);
+        }
+    }
+
+    store.invalidate_packs();
+
+    // Prune loose objects that are now safely stored in the new packfile.
+    let mut pruned_loose = 0usize;
+    for loose_oid in store.list_loose_oids()? {
+        if visited.contains(&loose_oid) {
+            let path = store.loose_path(loose_oid);
+            if fs::remove_file(&path).is_ok() {
+                pruned_loose += 1;
+                if let Some(shard_dir) = path.parent() {
+                    if let Ok(mut it) = fs::read_dir(shard_dir) {
+                        if it.next().is_none() {
+                            let _ = fs::remove_dir(shard_dir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let pruned_refs = if prune_refs {
+        refs.pack_refs(&store)?
+    } else {
+        0
+    };
+
+    println!(
+        "Packed {} objects ({} deltas) into {} (pruned {} loose objects, {} loose refs).",
+        written.object_count,
+        written.delta_count,
+        written
+            .pack_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pack"),
+        pruned_loose,
+        pruned_refs
+    );
+    Ok(())
+}
+
 fn diff_tree_maps(
     store: &ObjectStore,
     old_map: &BTreeMap<String, (TreeMode, Oid)>,

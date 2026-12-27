@@ -174,6 +174,15 @@ pub enum Command {
         /// Branch or commit to merge into HEAD
         branch: String,
     },
+    /// Pack reachable objects, prune loose objects, and optionally pack refs
+    Gc {
+        /// Enable OFS_DELTA sliding-window compression
+        #[arg(long = "aggressive-delta")]
+        aggressive_delta: bool,
+        /// Pack loose refs into .git/packed-refs and prune loose ref files
+        #[arg(long = "prune-refs")]
+        prune_refs: bool,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -246,5 +255,9 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Command::Diff { staged, revs } => porcelain::cmd_diff(&cwd, staged, &revs),
         Command::Merge { branch } => crate::merge::cmd_merge(&cwd, &branch),
+        Command::Gc {
+            aggressive_delta,
+            prune_refs,
+        } => porcelain::cmd_gc(&cwd, aggressive_delta, prune_refs),
     }
 }

@@ -41,5 +41,5 @@
 ## M7 — Packfile Writer (gc), Full Interop Suite & Polish
 
 - [x] `M7.1` `feat(pack): implement .pack/.idx v2 writer with CRC32 and optional OFS_DELTA encoder` — Added `create_delta`, atomic `PackWriter` (`OFS_DELTA` window + round-trip safety + `flate2::Crc`), and `tests/pack_writer_interop.rs` passing `git verify-pack -v` and `git fsck --full --strict`.
-- [ ] `M7.2` `feat(gc): implement minigit gc with reachability walk and loose object/ref pruning`
+- [x] `M7.2` `feat(gc): implement minigit gc with reachability walk and loose object/ref pruning` — Added `gc [--aggressive-delta] [--prune-refs]` (reachability walk, atomic pack write, loose/pack pruning, `packed-refs`) and `tests/gc_interop.rs` passing strict real-`git` checks.
 - [ ] `M7.3` `test(interop): implement full bidirectional tests/git_interop.rs and README.md polish`
