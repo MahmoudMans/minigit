@@ -28,7 +28,7 @@
 ## M5 — 3-Way Merge Engine & Conflict Resolution
 
 - [x] `M5.1` `feat(merge): implement commit DAG LCA merge-base finder` — Added ancestor-coloring `find_merge_bases`/`find_merge_base` and shared `is_ancestor` with linear/fork/diamond/crisscross/disjoint unit tests.
-- [ ] `M5.2` `feat(merge): implement line-level 3-way merge and standard Git conflict markers`
+- [x] `M5.2` `feat(merge): implement line-level 3-way merge and standard Git conflict markers` — Added Myers-based `merge_bytes` with `<<<<<<< HEAD`/`=======`/`>>>>>>>` markers, convergent edit auto-resolution, binary and trailing-newline handling.
 - [ ] `M5.3` `feat(merge): implement merge command, index stages 1-3, and MERGE_HEAD commit flow`
 
 ## M6 — Packfile Reader & Delta Reconstruction
