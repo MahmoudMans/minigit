@@ -152,6 +152,14 @@ pub enum Command {
         /// Target branch, tag, or commit
         target: Option<String>,
     },
+    /// Show changes between commits, commit and working tree, etc.
+    Diff {
+        /// Compare staged changes (index) against HEAD
+        #[arg(long = "staged", alias = "cached")]
+        staged: bool,
+        /// Optional revisions (0, 1, or 2)
+        revs: Vec<String>,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -221,5 +229,6 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Checkout { new_branch, target } => {
             porcelain::cmd_checkout(&cwd, new_branch.as_deref(), target.as_deref())
         }
+        Command::Diff { staged, revs } => porcelain::cmd_diff(&cwd, staged, &revs),
     }
 }

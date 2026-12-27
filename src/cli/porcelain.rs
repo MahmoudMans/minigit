@@ -931,3 +931,138 @@ pub fn cmd_checkout(cwd: &Path, new_branch: Option<&str>, target: Option<&str>) 
     }
     Ok(())
 }
+
+pub fn cmd_diff(cwd: &Path, staged: bool, revs: &[String]) -> Result<()> {
+    use crate::diff::{format_file_diff, FileDiffInput, DEFAULT_CONTEXT};
+
+    let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let refs = RefStore::new(repo.git_dir().to_path_buf());
+
+    let mut out = String::new();
+
+    if staged {
+        if !revs.is_empty() {
+            return Err(MiniGitError::InvalidArgument(
+                "diff --staged does not accept revision arguments".into(),
+            ));
+        }
+        let (_, head_oid) = refs.resolve_head()?;
+        let old_map = match head_oid {
+            Some(oid) => {
+                let tree = crate::revparse::peel_to_tree(&store, oid)?;
+                flatten_tree(&store, tree)?
+            }
+            None => BTreeMap::new(),
+        };
+        let index = Index::load(&repo.index_path())?;
+        let mut new_map = BTreeMap::new();
+        for e in &index.entries {
+            if e.stage() == 0 {
+                new_map.insert(e.path_str()?.to_string(), (e.tree_mode()?, e.oid));
+            }
+        }
+        diff_tree_maps(&store, &old_map, &new_map, &mut out)?;
+    } else if revs.len() == 2 {
+        let oid_a = crate::revparse::revparse(&repo, &store, &revs[0])?;
+        let oid_b = crate::revparse::revparse(&repo, &store, &revs[1])?;
+        let tree_a = crate::revparse::peel_to_tree(&store, oid_a)?;
+        let tree_b = crate::revparse::peel_to_tree(&store, oid_b)?;
+        let map_a = flatten_tree(&store, tree_a)?;
+        let map_b = flatten_tree(&store, tree_b)?;
+        diff_tree_maps(&store, &map_a, &map_b, &mut out)?;
+    } else if revs.is_empty() || revs.len() == 1 {
+        let old_map = if let Some(rev) = revs.first() {
+            let oid = crate::revparse::revparse(&repo, &store, rev)?;
+            let tree = crate::revparse::peel_to_tree(&store, oid)?;
+            flatten_tree(&store, tree)?
+        } else {
+            let index = Index::load(&repo.index_path())?;
+            let mut m = BTreeMap::new();
+            for e in &index.entries {
+                if e.stage() == 0 {
+                    m.insert(e.path_str()?.to_string(), (e.tree_mode()?, e.oid));
+                }
+            }
+            m
+        };
+
+        for (path, (old_mode, old_oid)) in &old_map {
+            let old_body = store.read_object(*old_oid)?.body;
+            let full = repo.worktree().join(path);
+            let diff_chunk = match fs::symlink_metadata(&full) {
+                Err(_) => format_file_diff(
+                    &FileDiffInput {
+                        path,
+                        old: Some((*old_mode, *old_oid, &old_body)),
+                        new: None,
+                    },
+                    DEFAULT_CONTEXT,
+                ),
+                Ok(_) => {
+                    let (wt_bytes, wt_mode, _) = read_worktree_blob(&full)?;
+                    let wt_oid = Oid::hash_object(ObjectKind::Blob, &wt_bytes);
+                    format_file_diff(
+                        &FileDiffInput {
+                            path,
+                            old: Some((*old_mode, *old_oid, &old_body)),
+                            new: Some((wt_mode, wt_oid, &wt_bytes)),
+                        },
+                        DEFAULT_CONTEXT,
+                    )
+                }
+            };
+            out.push_str(&diff_chunk);
+        }
+    } else {
+        return Err(MiniGitError::InvalidArgument(
+            "diff accepts at most two revisions".into(),
+        ));
+    }
+
+    print!("{out}");
+    Ok(())
+}
+
+fn diff_tree_maps(
+    store: &ObjectStore,
+    old_map: &BTreeMap<String, (TreeMode, Oid)>,
+    new_map: &BTreeMap<String, (TreeMode, Oid)>,
+    out: &mut String,
+) -> Result<()> {
+    use crate::diff::{format_file_diff, FileDiffInput, DEFAULT_CONTEXT};
+
+    let all_paths: BTreeSet<&String> = old_map.keys().chain(new_map.keys()).collect();
+    for path in all_paths {
+        let old_meta = old_map.get(path).copied();
+        let new_meta = new_map.get(path).copied();
+        if old_meta == new_meta {
+            continue;
+        }
+        let old_body = match old_meta {
+            Some((_, oid)) => Some(store.read_object(oid)?.body),
+            None => None,
+        };
+        let new_body = match new_meta {
+            Some((_, oid)) => Some(store.read_object(oid)?.body),
+            None => None,
+        };
+        let old_tuple = match (old_meta, old_body.as_deref()) {
+            (Some((m, o)), Some(b)) => Some((m, o, b)),
+            _ => None,
+        };
+        let new_tuple = match (new_meta, new_body.as_deref()) {
+            (Some((m, o)), Some(b)) => Some((m, o, b)),
+            _ => None,
+        };
+        out.push_str(&format_file_diff(
+            &FileDiffInput {
+                path,
+                old: old_tuple,
+                new: new_tuple,
+            },
+            DEFAULT_CONTEXT,
+        ));
+    }
+    Ok(())
+}
