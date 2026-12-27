@@ -117,20 +117,28 @@ impl RefStore {
     }
 
     /// Delete a ref from loose storage and/or `.git/packed-refs`.
+    /// Acquires `<ref>.lock` first, updates `packed-refs` under `packed-refs.lock` before
+    /// unlinking the loose ref (preventing ref resurrection or lost updates on lock contention).
     pub fn delete_ref(&self, ref_name: &str) -> Result<()> {
         validate_ref_name(ref_name)?;
         let loose_path = self.git_dir.join(ref_name);
+        let _ref_lock = RefLock::acquire(&loose_path)?;
         let mut removed = false;
+
+        let packed_path = self.packed_refs_path();
+        if packed_path.is_file() {
+            let mut packed_lock = RefLock::acquire(&packed_path)?;
+            let mut packed = self.read_packed_refs()?;
+            if packed.remove(ref_name).is_some() {
+                packed_lock.commit(&format_packed_refs(&packed))?;
+                removed = true;
+            }
+        }
+
         if loose_path.is_file() {
             fs::remove_file(&loose_path)?;
             removed = true;
             prune_empty_ref_dirs(&self.git_dir.join("refs"), loose_path.parent());
-        }
-
-        let mut packed = self.read_packed_refs()?;
-        if packed.remove(ref_name).is_some() {
-            write_packed_refs_atomic(&self.packed_refs_path(), &packed)?;
-            removed = true;
         }
 
         if !removed {
@@ -235,21 +243,16 @@ impl RefStore {
         Ok(out)
     }
 
-    /// Pack all loose refs into `.git/packed-refs` atomically and remove packed loose files.
-    /// Writes `^<peeled>` lines for annotated tag objects.
+    /// Pack all non-symbolic loose refs into `.git/packed-refs` atomically and remove packed
+    /// loose files only while holding `<ref>.lock` and verifying the OID still matches.
+    /// Writes `^<peeled>` lines for annotated tag objects and leaves loose symbolic refs intact.
     pub fn pack_refs(&self, store: &ObjectStore) -> Result<usize> {
-        let all = self.list_all_refs()?;
-        let mut packed = BTreeMap::new();
-        for (name, oid) in &all {
-            let peeled = peel_tag_if_annotated(store, *oid)?;
-            packed.insert(name.clone(), (*oid, peeled));
-        }
-        write_packed_refs_atomic(&self.packed_refs_path(), &packed)?;
-
-        let mut pruned = 0usize;
+        let mut packed_lock = RefLock::acquire(&self.packed_refs_path())?;
+        let mut packed = self.read_packed_refs()?;
         let refs_dir = self.git_dir.join("refs");
+        let mut loose_candidates: Vec<(String, Oid, PathBuf)> = Vec::new();
+
         if refs_dir.is_dir() {
-            let mut to_remove = Vec::new();
             for entry in WalkDir::new(&refs_dir).follow_links(false) {
                 let entry = entry.map_err(|e| MiniGitError::Io(e.into()))?;
                 if !entry.file_type().is_file() {
@@ -259,15 +262,59 @@ impl RefStore {
                     continue;
                 };
                 let name = path_to_ref_name(rel);
-                if !name.ends_with(".lock") && packed.contains_key(&name) {
-                    to_remove.push(entry.path().to_path_buf());
+                if name.ends_with(".lock") || !name.starts_with("refs/") {
+                    continue;
+                }
+                let content = fs::read_to_string(entry.path())?;
+                let trimmed = content.trim();
+                // Preserve loose symbolic refs (e.g. refs/remotes/origin/HEAD).
+                if trimmed.starts_with("ref:") {
+                    continue;
+                }
+                let oid = Oid::from_hex(trimmed)
+                    .map_err(|_| MiniGitError::InvalidRef(format!("{name} ({trimmed})")))?;
+                let peeled = peel_tag_if_annotated(store, oid)?;
+                packed.insert(name.clone(), (oid, peeled));
+                loose_candidates.push((name, oid, entry.path().to_path_buf()));
+            }
+        }
+
+        // Refresh peeled entries for any previously packed refs whose tag objects exist.
+        let keys: Vec<String> = packed.keys().cloned().collect();
+        for key in keys {
+            if let Some((oid, peeled)) = packed.get(&key).copied() {
+                if peeled.is_none() {
+                    let computed = peel_tag_if_annotated(store, oid)?;
+                    if computed.is_some() {
+                        packed.insert(key, (oid, computed));
+                    }
                 }
             }
-            for p in to_remove {
-                let parent = p.parent().map(Path::to_path_buf);
-                fs::remove_file(&p)?;
-                pruned += 1;
-                prune_empty_ref_dirs(&refs_dir, parent.as_deref());
+        }
+
+        packed_lock.commit(&format_packed_refs(&packed))?;
+
+        let mut pruned = 0usize;
+        for (_name, packed_oid, path) in loose_candidates {
+            let Ok(_ref_lock) = RefLock::acquire(&path) else {
+                continue;
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let trimmed = content.trim();
+            if trimmed.starts_with("ref:") {
+                continue;
+            }
+            if Oid::from_hex(trimmed).ok() == Some(packed_oid) {
+                let parent = path.parent().map(Path::to_path_buf);
+                if fs::remove_file(&path).is_ok() {
+                    pruned += 1;
+                    prune_empty_ref_dirs(&refs_dir, parent.as_deref());
+                }
             }
         }
         Ok(pruned)
@@ -291,10 +338,7 @@ fn peel_tag_if_annotated(store: &ObjectStore, oid: Oid) -> Result<Option<Oid>> {
     Ok(peeled)
 }
 
-fn write_packed_refs_atomic(
-    path: &Path,
-    refs: &BTreeMap<String, (Oid, Option<Oid>)>,
-) -> Result<()> {
+fn format_packed_refs(refs: &BTreeMap<String, (Oid, Option<Oid>)>) -> Vec<u8> {
     let mut buf = String::from("# pack-refs with: peeled fully-peeled sorted \n");
     for (name, (oid, peeled)) in refs {
         buf.push_str(&format!("{} {name}\n", oid.to_hex()));
@@ -302,40 +346,16 @@ fn write_packed_refs_atomic(
             buf.push_str(&format!("^{}\n", p.to_hex()));
         }
     }
-    write_ref_file_atomic(path, buf.as_bytes())
+    buf.into_bytes()
 }
 
 /// Write a ref file atomically using an exclusive `<path>.lock` created with `create_new(true)`.
 pub fn write_ref_file_atomic(dest: &Path, data: &[u8]) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut lock_os = dest.as_os_str().to_os_string();
-    lock_os.push(".lock");
-    let lock_path = PathBuf::from(lock_os);
-
-    let mut guard = RefLock {
-        dest: dest.to_path_buf(),
-        lock_path: lock_path.clone(),
-        file: Some(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-                .map_err(|e| {
-                    if e.kind() == ErrorKind::AlreadyExists {
-                        MiniGitError::LockContention { path: lock_path }
-                    } else {
-                        MiniGitError::Io(e)
-                    }
-                })?,
-        ),
-        committed: false,
-    };
+    let mut guard = RefLock::acquire(dest)?;
     guard.commit(data)
 }
 
-struct RefLock {
+pub struct RefLock {
     dest: PathBuf,
     lock_path: PathBuf,
     file: Option<File>,
@@ -343,7 +363,35 @@ struct RefLock {
 }
 
 impl RefLock {
-    fn commit(&mut self, data: &[u8]) -> Result<()> {
+    pub fn acquire(dest: &Path) -> Result<Self> {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut lock_os = dest.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|e| {
+                if e.kind() == ErrorKind::AlreadyExists {
+                    MiniGitError::LockContention {
+                        path: lock_path.clone(),
+                    }
+                } else {
+                    MiniGitError::Io(e)
+                }
+            })?;
+        Ok(Self {
+            dest: dest.to_path_buf(),
+            lock_path,
+            file: Some(file),
+            committed: false,
+        })
+    }
+
+    pub fn commit(&mut self, data: &[u8]) -> Result<()> {
         let mut f = self
             .file
             .take()
@@ -368,12 +416,15 @@ impl Drop for RefLock {
 
 pub fn validate_ref_name(name: &str) -> Result<()> {
     if name.is_empty()
-        || name.starts_with('/')
+        || !name.starts_with("refs/")
         || name.ends_with('/')
         || name.contains("..")
         || name.contains("//")
         || name.contains('\\')
         || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || name.split('/').any(|seg| {
+            seg.is_empty() || seg == "." || seg.starts_with('.') || seg.ends_with(".lock")
+        })
     {
         return Err(MiniGitError::InvalidRef(name.to_string()));
     }

@@ -92,37 +92,40 @@ impl Repository {
     }
 
     /// Convert `path` (absolute or relative to `worktree` / CWD) into a normalized
-    /// forward-slash repository-relative path. Rejects `.git` internals and paths
-    /// escaping the worktree.
+    /// forward-slash repository-relative path. Preserves leaf symlinks, rejects paths
+    /// beyond intermediate symlinks, rejects `.git` (case-insensitive, at any depth),
+    /// and rejects paths escaping the worktree.
     pub fn rel_path(&self, path: &Path) -> Result<String> {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
             let cwd = env::current_dir()?;
-            let joined = cwd.join(path);
-            normalize_lexical(&joined)
+            let cwd_canon = cwd.canonicalize().unwrap_or(cwd);
+            cwd_canon.join(path)
         };
 
         let abs_norm = normalize_lexical(&abs);
         let wt_norm = normalize_lexical(&self.worktree);
+        let canon_wt = self
+            .worktree
+            .canonicalize()
+            .unwrap_or_else(|_| wt_norm.clone());
 
-        let rel = match abs_norm.strip_prefix(&wt_norm) {
-            Ok(r) => r.to_path_buf(),
-            Err(_) => {
-                // Handle symlinked roots (e.g. /var vs /private/var on macOS).
-                let canon_wt = self
-                    .worktree
-                    .canonicalize()
-                    .unwrap_or_else(|_| wt_norm.clone());
-                let canon_abs = canonicalize_with_tail(&abs_norm);
-                canon_abs
-                    .strip_prefix(&canon_wt)
-                    .map_err(|_| MiniGitError::InvalidPath {
-                        path: path.to_path_buf(),
-                        reason: "path is outside repository worktree".to_string(),
-                    })?
-                    .to_path_buf()
-            }
+        let rel = if let Ok(r) = abs_norm.strip_prefix(&wt_norm) {
+            r.to_path_buf()
+        } else if let Ok(r) = abs_norm.strip_prefix(&canon_wt) {
+            r.to_path_buf()
+        } else if fs::symlink_metadata(&abs_norm).is_ok_and(|m| m.file_type().is_dir())
+            && abs_norm.canonicalize().ok().as_ref() == Some(&canon_wt)
+        {
+            PathBuf::new()
+        } else {
+            rel_path_from_canonical_ancestor(&abs_norm, &canon_wt).ok_or_else(|| {
+                MiniGitError::InvalidPath {
+                    path: path.to_path_buf(),
+                    reason: "path is outside repository worktree".to_string(),
+                }
+            })?
         };
 
         let mut parts = Vec::new();
@@ -145,11 +148,25 @@ impl Repository {
             }
         }
 
-        if parts.first().copied() == Some(".git") {
+        if parts.iter().any(|p| p.eq_ignore_ascii_case(".git")) {
             return Err(MiniGitError::InvalidPath {
                 path: path.to_path_buf(),
                 reason: "path inside .git directory is not allowed".to_string(),
             });
+        }
+
+        // Reject paths traversing through any intermediate symlink inside the worktree.
+        let mut cursor = self.worktree.clone();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            cursor.push(part);
+            if let Ok(meta) = fs::symlink_metadata(&cursor) {
+                if meta.file_type().is_symlink() {
+                    return Err(MiniGitError::InvalidPath {
+                        path: path.to_path_buf(),
+                        reason: format!("path is beyond a symbolic link '{part}'"),
+                    });
+                }
+            }
         }
 
         Ok(parts.join("/"))
@@ -288,20 +305,21 @@ pub fn write_file_atomic(dest: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Validate a Git branch name against basic structural rules.
+/// Validate a Git branch name against structural rules on every `/`-separated component.
 pub fn validate_branch_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.starts_with('/')
         || name.ends_with('/')
-        || name.starts_with('.')
         || name.starts_with('-')
-        || name.ends_with(".lock")
         || name.contains("..")
         || name.contains("//")
         || name.contains("@{")
         || name == "@"
         || name.chars().any(|c| {
             c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+        || name.split('/').any(|seg| {
+            seg.is_empty() || seg == "." || seg.starts_with('.') || seg.ends_with(".lock")
         })
     {
         return Err(MiniGitError::InvalidBranchName(name.to_string()));
@@ -576,27 +594,34 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn canonicalize_with_tail(path: &Path) -> PathBuf {
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
-    }
+/// Match `abs_norm` against `canon_wt` by peeling components upward starting with the leaf
+/// (so leaf symlinks and in-repo intermediate symlinks are preserved verbatim instead of followed).
+fn rel_path_from_canonical_ancestor(abs_norm: &Path, canon_wt: &Path) -> Option<PathBuf> {
     let mut tail = Vec::new();
-    let mut cur = path.to_path_buf();
-    while !cur.exists() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-            if !cur.pop() {
-                break;
+    let mut cur = abs_norm.to_path_buf();
+    // Always peel at least the leaf component so leaf symlinks are never canonicalized.
+    let leaf = cur.file_name()?;
+    tail.push(leaf.to_os_string());
+    if !cur.pop() {
+        return None;
+    }
+
+    loop {
+        if let Ok(canon_cur) = cur.canonicalize() {
+            if canon_cur == canon_wt {
+                let mut rel = PathBuf::new();
+                for name in tail.iter().rev() {
+                    rel.push(name);
+                }
+                return Some(rel);
             }
-        } else {
-            break;
+        }
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        if !cur.pop() {
+            return None;
         }
     }
-    let mut base = cur.canonicalize().unwrap_or(cur);
-    for name in tail.into_iter().rev() {
-        base.push(name);
-    }
-    base
 }
 
 #[cfg(test)]

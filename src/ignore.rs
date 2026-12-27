@@ -62,8 +62,11 @@ impl GitIgnore {
         // Collect `.gitignore` paths sorted shallowest-first so parent rules apply before nested rules.
         let mut paths = Vec::new();
         let walker = WalkDir::new(worktree).into_iter().filter_entry(|e| {
-            let name = e.file_name().to_str();
-            !(e.depth() > 0 && name == Some(".git"))
+            let is_dotgit = e
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(".git"));
+            !(e.depth() > 0 && is_dotgit)
         });
         for entry in walker {
             let entry = entry.map_err(|e| MiniGitError::Io(e.into()))?;
@@ -99,7 +102,7 @@ impl GitIgnore {
         if norm.is_empty() {
             return false;
         }
-        if norm == ".git" || norm.starts_with(".git/") {
+        if norm.split('/').any(|seg| seg.eq_ignore_ascii_case(".git")) {
             return true;
         }
 
@@ -145,7 +148,10 @@ pub fn walk_worktree_files(worktree: &Path, ignore: &GitIgnore) -> Result<Vec<St
                 return false;
             };
             let rel_str = path_to_forward_slash(rel);
-            if rel_str == ".git" || rel_str.starts_with(".git/") {
+            if rel_str
+                .split('/')
+                .any(|seg| seg.eq_ignore_ascii_case(".git"))
+            {
                 return false;
             }
             if e.file_type().is_dir() && ignore.is_ignored(&rel_str, true) {
