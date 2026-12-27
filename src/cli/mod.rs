@@ -104,6 +104,46 @@ pub enum Command {
         #[arg(long = "short", short = 's')]
         short: bool,
     },
+    /// Show commit logs
+    Log {
+        /// Limit the number of commits to output
+        #[arg(short = 'n', long = "max-count")]
+        max_count: Option<usize>,
+        /// Shorthand for compact single-line format
+        #[arg(long = "oneline")]
+        oneline: bool,
+        /// Draw a text-based graphical representation of the commit history
+        #[arg(long = "graph")]
+        graph: bool,
+        /// Starting revision (defaults to HEAD)
+        rev: Option<String>,
+    },
+    /// List, create, or delete branches
+    Branch {
+        /// Delete a branch if fully merged into HEAD
+        #[arg(short = 'd', conflicts_with = "force_delete")]
+        delete: bool,
+        /// Force delete a branch regardless of merge status
+        #[arg(short = 'D', conflicts_with = "delete")]
+        force_delete: bool,
+        /// Branch name to create or delete
+        name: Option<String>,
+        /// Start point revision (defaults to HEAD)
+        start_point: Option<String>,
+    },
+    /// Create or list tags
+    Tag {
+        /// Create an annotated tag object
+        #[arg(short = 'a')]
+        annotated: bool,
+        /// Tag message (required with -a)
+        #[arg(short = 'm')]
+        message: Option<String>,
+        /// Tag name
+        name: Option<String>,
+        /// Target revision (defaults to HEAD)
+        target: Option<String>,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -140,5 +180,35 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Rm { cached, paths } => porcelain::cmd_rm(&cwd, cached, &paths),
         Command::Commit { message } => porcelain::cmd_commit(&cwd, &message),
         Command::Status { short } => porcelain::cmd_status(&cwd, short),
+        Command::Log {
+            max_count,
+            oneline,
+            graph,
+            rev,
+        } => porcelain::cmd_log(&cwd, max_count, oneline, graph, rev.as_deref()),
+        Command::Branch {
+            delete,
+            force_delete,
+            name,
+            start_point,
+        } => porcelain::cmd_branch(
+            &cwd,
+            delete,
+            force_delete,
+            name.as_deref(),
+            start_point.as_deref(),
+        ),
+        Command::Tag {
+            annotated,
+            message,
+            name,
+            target,
+        } => porcelain::cmd_tag(
+            &cwd,
+            annotated,
+            message.as_deref(),
+            name.as_deref(),
+            target.as_deref(),
+        ),
     }
 }

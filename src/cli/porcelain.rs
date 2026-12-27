@@ -482,3 +482,258 @@ pub fn cmd_status(cwd: &Path, short: bool) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn cmd_log(
+    cwd: &Path,
+    max_count: Option<usize>,
+    oneline: bool,
+    graph: bool,
+    rev: Option<&str>,
+) -> Result<()> {
+    use std::collections::{BinaryHeap, HashSet};
+
+    let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let start_oid = crate::revparse::revparse(&repo, &store, rev.unwrap_or("HEAD"))?;
+    let start_commit = crate::revparse::peel_to_commit(&store, start_oid)?;
+
+    let mut heap: BinaryHeap<(i64, u64, Oid)> = BinaryHeap::new();
+    let mut visited: HashSet<Oid> = HashSet::new();
+    let mut seq = 0u64;
+
+    let raw0 = store.read_object(start_commit)?;
+    let c0 = Commit::parse(&raw0.body)?;
+    heap.push((c0.committer.timestamp, u64::MAX - seq, start_commit));
+    visited.insert(start_commit);
+    seq += 1;
+
+    let mut lanes: Vec<Oid> = vec![start_commit];
+    let mut printed = 0usize;
+
+    while let Some((_, _, oid)) = heap.pop() {
+        if max_count.is_some_and(|limit| printed >= limit) {
+            break;
+        }
+        let raw = store.read_object(oid)?;
+        let commit = Commit::parse(&raw.body)?;
+
+        let prefix = if graph {
+            let pos = lanes.iter().position(|&x| x == oid).unwrap_or_else(|| {
+                lanes.push(oid);
+                lanes.len() - 1
+            });
+            let mut line = String::new();
+            for i in 0..lanes.len() {
+                if i == pos {
+                    line.push_str("* ");
+                } else {
+                    line.push_str("| ");
+                }
+            }
+            // Update active lanes with this commit's parents.
+            if let Some(&first_parent) = commit.parents.first() {
+                lanes[pos] = first_parent;
+                for &extra_parent in commit.parents.iter().skip(1) {
+                    if !lanes.contains(&extra_parent) {
+                        lanes.insert(pos + 1, extra_parent);
+                    }
+                }
+                // Collapse duplicate lane references to the same commit.
+                let mut seen_lane = HashSet::new();
+                lanes.retain(|l| seen_lane.insert(*l));
+            } else {
+                lanes.remove(pos);
+            }
+            line
+        } else {
+            String::new()
+        };
+
+        if oneline {
+            println!("{prefix}{} {}", oid.short(7), commit.subject());
+        } else {
+            if printed > 0 && !graph {
+                println!();
+            }
+            println!("{prefix}commit {}", oid.to_hex());
+            let cont = if graph {
+                "| ".repeat(lanes.len())
+            } else {
+                String::new()
+            };
+            if commit.parents.len() > 1 {
+                let parents_short: Vec<String> =
+                    commit.parents.iter().map(|p| p.short(7)).collect();
+                println!("{cont}Merge: {}", parents_short.join(" "));
+            }
+            println!(
+                "{cont}Author: {} <{}>",
+                commit.author.name, commit.author.email
+            );
+            println!(
+                "{cont}Date:   {} {}",
+                commit.author.timestamp, commit.author.tz_offset
+            );
+            println!("{cont}");
+            for line in commit.message.lines() {
+                println!("{cont}    {line}");
+            }
+        }
+        printed += 1;
+
+        for parent in commit.parents {
+            if visited.insert(parent) {
+                let p_raw = store.read_object(parent)?;
+                let p_commit = Commit::parse(&p_raw.body)?;
+                heap.push((p_commit.committer.timestamp, u64::MAX - seq, parent));
+                seq += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn is_ancestor(store: &ObjectStore, ancestor: Oid, descendant: Oid) -> Result<bool> {
+    use std::collections::{HashSet, VecDeque};
+
+    if ancestor == descendant {
+        return Ok(true);
+    }
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    queue.push_back(descendant);
+    visited.insert(descendant);
+
+    while let Some(cur) = queue.pop_front() {
+        let raw = store.read_object(cur)?;
+        let commit = Commit::parse(&raw.body)?;
+        for parent in commit.parents {
+            if parent == ancestor {
+                return Ok(true);
+            }
+            if visited.insert(parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub fn cmd_branch(
+    cwd: &Path,
+    delete: bool,
+    force_delete: bool,
+    name: Option<&str>,
+    start_point: Option<&str>,
+) -> Result<()> {
+    let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let refs = RefStore::new(repo.git_dir().to_path_buf());
+
+    if delete || force_delete {
+        let branch_name = name
+            .ok_or_else(|| MiniGitError::BranchError("branch name required for deletion".into()))?;
+        let current = refs.current_branch()?;
+        if current.as_deref() == Some(branch_name) {
+            return Err(MiniGitError::BranchError(format!(
+                "cannot delete checked-out branch '{branch_name}'"
+            )));
+        }
+        let full_ref = format!("refs/heads/{branch_name}");
+        let target_oid = refs.read_ref(&full_ref)?.ok_or_else(|| {
+            MiniGitError::BranchError(format!("branch '{branch_name}' not found"))
+        })?;
+        if delete && !force_delete {
+            let (_, head_oid) = refs.resolve_head()?;
+            let head_commit = head_oid.ok_or_else(|| {
+                MiniGitError::BranchError("cannot verify merge status on unborn HEAD".into())
+            })?;
+            if !is_ancestor(&store, target_oid, head_commit)? {
+                return Err(MiniGitError::BranchError(format!(
+                    "branch '{branch_name}' is not fully merged (use -D to force delete)"
+                )));
+            }
+        }
+        refs.delete_ref(&full_ref)?;
+        println!(
+            "Deleted branch {branch_name} (was {}).",
+            target_oid.short(7)
+        );
+        return Ok(());
+    }
+
+    let Some(branch_name) = name else {
+        let current = refs.current_branch()?;
+        for b in refs.list_branches()?.keys() {
+            if current.as_deref() == Some(b.as_str()) {
+                println!("* {b}");
+            } else {
+                println!("  {b}");
+            }
+        }
+        return Ok(());
+    };
+
+    crate::repo::validate_branch_name(branch_name)?;
+    let full_ref = format!("refs/heads/{branch_name}");
+    if refs.read_ref(&full_ref)?.is_some() {
+        return Err(MiniGitError::BranchError(format!(
+            "a branch named '{branch_name}' already exists"
+        )));
+    }
+    let start_rev = start_point.unwrap_or("HEAD");
+    let raw_oid = crate::revparse::revparse(&repo, &store, start_rev)?;
+    let commit_oid = crate::revparse::peel_to_commit(&store, raw_oid)?;
+    refs.write_ref(&full_ref, commit_oid)?;
+    Ok(())
+}
+
+pub fn cmd_tag(
+    cwd: &Path,
+    annotated: bool,
+    message: Option<&str>,
+    name: Option<&str>,
+    target: Option<&str>,
+) -> Result<()> {
+    let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let refs = RefStore::new(repo.git_dir().to_path_buf());
+
+    let Some(tag_name) = name else {
+        for t in refs.list_tags()?.keys() {
+            println!("{t}");
+        }
+        return Ok(());
+    };
+
+    crate::repo::validate_branch_name(tag_name)
+        .map_err(|_| MiniGitError::TagError(format!("invalid tag name '{tag_name}'")))?;
+    let full_ref = format!("refs/tags/{tag_name}");
+    if refs.read_ref(&full_ref)?.is_some() {
+        return Err(MiniGitError::TagError(format!(
+            "tag '{tag_name}' already exists"
+        )));
+    }
+
+    let target_oid = crate::revparse::revparse(&repo, &store, target.unwrap_or("HEAD"))?;
+    let ref_oid = if annotated || message.is_some() {
+        let msg = message.ok_or_else(|| {
+            MiniGitError::TagError("annotated tag (-a) requires a message (-m)".into())
+        })?;
+        let target_raw = store.read_object(target_oid)?;
+        let tagger = repo.resolve_committer()?;
+        let tag_obj = crate::objects::Tag::new(
+            target_oid,
+            target_raw.kind,
+            tag_name.to_string(),
+            Some(tagger),
+            crate::cli::plumbing::normalize_commit_message(msg),
+        );
+        store.write_raw(&tag_obj.to_raw())?
+    } else {
+        target_oid
+    };
+
+    refs.write_ref(&full_ref, ref_oid)?;
+    Ok(())
+}
