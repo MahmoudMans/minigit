@@ -132,30 +132,45 @@ impl IndexEntry {
             && self.file_size == meta_size
     }
 
-    /// Racy-git check (decision D04): if the file's mtime second is >= index mtime second,
+    /// Racy-git check (decision D04): if the entry's mtime second is >= index file mtime second,
     /// fall back to content hashing even if stat fields look identical.
-    pub fn is_racy(&self, meta: &fs::Metadata) -> bool {
-        (meta.mtime() as u32) >= self.mtime_sec
+    pub fn is_racy(&self, index_mtime_sec: Option<u32>) -> bool {
+        index_mtime_sec.is_none_or(|im| self.mtime_sec >= im)
     }
 }
 
 /// In-memory representation of `.git/index` v2.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Index {
     pub entries: Vec<IndexEntry>,
+    pub file_mtime_sec: Option<u32>,
 }
+
+impl PartialEq for Index {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for Index {}
 
 impl Index {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            file_mtime_sec: None,
         }
     }
 
     /// Load `.git/index`, returning an empty `Index` if the file does not yet exist.
     pub fn load(index_path: &Path) -> Result<Self> {
+        let file_mtime_sec = fs::metadata(index_path).ok().map(|m| m.mtime() as u32);
         match fs::read(index_path) {
-            Ok(bytes) => Self::parse(&bytes),
+            Ok(bytes) => {
+                let mut idx = Self::parse(&bytes)?;
+                idx.file_mtime_sec = file_mtime_sec;
+                Ok(idx)
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::new()),
             Err(e) => Err(MiniGitError::Io(e)),
         }
@@ -311,7 +326,10 @@ impl Index {
             }
         }
 
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            file_mtime_sec: None,
+        })
     }
 
     /// Serialize to binary Git index v2 format sorted by `(path_bytes ASC, stage ASC)`.

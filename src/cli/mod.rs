@@ -1,4 +1,5 @@
 pub mod plumbing;
+pub mod porcelain;
 
 use crate::error::Result;
 use crate::repo::Repository;
@@ -78,6 +79,31 @@ pub enum Command {
         #[arg(short = 'm')]
         message: String,
     },
+    /// Add file contents to the index
+    Add {
+        /// Files or directories to stage
+        paths: Vec<PathBuf>,
+    },
+    /// Remove files from the working tree and from the index
+    Rm {
+        /// Only remove from the index
+        #[arg(long = "cached")]
+        cached: bool,
+        /// Files or directories to remove
+        paths: Vec<PathBuf>,
+    },
+    /// Record changes to the repository
+    Commit {
+        /// Commit message
+        #[arg(short = 'm')]
+        message: String,
+    },
+    /// Show the working tree status
+    Status {
+        /// Give output in short-format
+        #[arg(long = "short", short = 's')]
+        short: bool,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -110,5 +136,9 @@ pub fn run(cli: Cli) -> Result<()> {
             parents,
             message,
         } => plumbing::commit_tree(&cwd, &tree, &parents, &message),
+        Command::Add { paths } => porcelain::cmd_add(&cwd, &paths),
+        Command::Rm { cached, paths } => porcelain::cmd_rm(&cwd, cached, &paths),
+        Command::Commit { message } => porcelain::cmd_commit(&cwd, &message),
+        Command::Status { short } => porcelain::cmd_status(&cwd, short),
     }
 }
