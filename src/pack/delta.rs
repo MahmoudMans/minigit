@@ -162,3 +162,140 @@ fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8> {
         .ok_or_else(|| MiniGitError::CorruptDelta("delta cursor overflow".into()))?;
     Ok(b)
 }
+
+const DELTA_BLOCK_LEN: usize = 16;
+
+/// Produce a Git binary delta transforming `source` into `target` using a 16-byte block
+/// hash index. Emits copy chunks `<= 0x10000` (encoding `0x10000` with size = 0) and insert
+/// chunks `<= 127` bytes.
+pub fn create_delta(source: &[u8], target: &[u8]) -> Vec<u8> {
+    use std::collections::HashMap;
+
+    let mut out = Vec::with_capacity(target.len().min(4096) + 16);
+    encode_le_varint(source.len() as u64, &mut out);
+    encode_le_varint(target.len() as u64, &mut out);
+
+    if source.len() < DELTA_BLOCK_LEN || source.len() > u32::MAX as usize {
+        emit_insert(&mut out, target);
+        return out;
+    }
+
+    // Index non-overlapping 16-byte blocks in `source`.
+    let mut index: HashMap<u64, usize> = HashMap::new();
+    let max_entries = 65_536usize;
+    let mut s_pos = 0usize;
+    while s_pos + DELTA_BLOCK_LEN <= source.len() && index.len() < max_entries {
+        if let Some(block) = source.get(s_pos..s_pos + DELTA_BLOCK_LEN) {
+            let h = fnv1a_64(block);
+            index.entry(h).or_insert(s_pos);
+        }
+        s_pos += DELTA_BLOCK_LEN;
+    }
+
+    let mut pending_insert: Vec<u8> = Vec::new();
+    let mut t_pos = 0usize;
+
+    while t_pos < target.len() {
+        let mut matched: Option<(usize, usize)> = None;
+        if t_pos + DELTA_BLOCK_LEN <= target.len() {
+            if let Some(block) = target.get(t_pos..t_pos + DELTA_BLOCK_LEN) {
+                if let Some(&src_off) = index.get(&fnv1a_64(block)) {
+                    if source.get(src_off..src_off + DELTA_BLOCK_LEN) == Some(block) {
+                        let mut len = DELTA_BLOCK_LEN;
+                        while src_off + len < source.len()
+                            && t_pos + len < target.len()
+                            && source.get(src_off + len) == target.get(t_pos + len)
+                        {
+                            len += 1;
+                        }
+                        matched = Some((src_off, len));
+                    }
+                }
+            }
+        }
+
+        if let Some((src_off, len)) = matched {
+            if !pending_insert.is_empty() {
+                emit_insert(&mut out, &pending_insert);
+                pending_insert.clear();
+            }
+            emit_copy(&mut out, src_off, len);
+            t_pos += len;
+        } else {
+            if let Some(&b) = target.get(t_pos) {
+                pending_insert.push(b);
+                if pending_insert.len() == 127 {
+                    emit_insert(&mut out, &pending_insert);
+                    pending_insert.clear();
+                }
+            }
+            t_pos += 1;
+        }
+    }
+
+    if !pending_insert.is_empty() {
+        emit_insert(&mut out, &pending_insert);
+    }
+    out
+}
+
+fn encode_le_varint(mut n: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (n & 0x7F) as u8;
+        n >>= 7;
+        if n != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+fn emit_insert(out: &mut Vec<u8>, bytes: &[u8]) {
+    for chunk in bytes.chunks(127) {
+        out.push(chunk.len() as u8);
+        out.extend_from_slice(chunk);
+    }
+}
+
+fn emit_copy(out: &mut Vec<u8>, mut offset: usize, mut remaining: usize) {
+    while remaining > 0 {
+        let chunk = remaining.min(DELTA_COPY_ZERO_SIZE);
+        let enc_size = if chunk == DELTA_COPY_ZERO_SIZE {
+            0usize
+        } else {
+            chunk
+        };
+        let mut cmd = 0x80u8;
+        let mut operands = Vec::with_capacity(7);
+        for (bit, shift) in [(0x01u8, 0), (0x02, 8), (0x04, 16), (0x08, 24)] {
+            let b = ((offset >> shift) & 0xFF) as u8;
+            if b != 0 {
+                cmd |= bit;
+                operands.push(b);
+            }
+        }
+        for (bit, shift) in [(0x10u8, 0), (0x20, 8), (0x40, 16)] {
+            let b = ((enc_size >> shift) & 0xFF) as u8;
+            if b != 0 {
+                cmd |= bit;
+                operands.push(b);
+            }
+        }
+        out.push(cmd);
+        out.extend_from_slice(&operands);
+        offset += chunk;
+        remaining -= chunk;
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
