@@ -275,11 +275,16 @@ impl Signature {
         let gt = name_email
             .rfind('>')
             .ok_or_else(|| MiniGitError::InvalidDate(s.to_string()))?;
-        if gt < lt {
+        if gt < lt || gt + 1 != name_email.len() {
             return Err(MiniGitError::InvalidDate(s.to_string()));
         }
-        let name = name_email[..lt].trim_end().to_string();
-        let email = name_email[lt + 1..gt].to_string();
+        let raw_name = &name_email[..lt];
+        let raw_email = &name_email[lt + 1..gt];
+        if raw_name.contains(['<', '>', '\n', '\r']) || raw_email.contains(['<', '>', '\n', '\r']) {
+            return Err(MiniGitError::InvalidDate(s.to_string()));
+        }
+        let name = raw_name.trim_end().to_string();
+        let email = raw_email.to_string();
 
         Ok(Self {
             name,

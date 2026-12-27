@@ -55,6 +55,16 @@ impl GitIgnore {
         Ok(())
     }
 
+    /// Parse a single `.gitignore` file skipping syntactically invalid glob lines (matching real `git`).
+    pub fn add_gitignore_content_tolerant(&mut self, base_dir: &str, content: &str) {
+        let base = base_dir.trim_matches('/').to_string();
+        for raw_line in content.lines() {
+            if let Ok(Some(rule)) = parse_rule(&base, raw_line) {
+                self.rules.push(rule);
+            }
+        }
+    }
+
     /// Load root and nested `.gitignore` files present inside `worktree`.
     /// `.git/` is always skipped.
     pub fn load_from_worktree(worktree: &Path) -> Result<Self> {
@@ -88,8 +98,9 @@ impl GitIgnore {
         });
 
         for (base_dir, file_path) in paths {
-            let content = fs::read_to_string(file_path)?;
-            gi.add_gitignore_content(&base_dir, &content)?;
+            let bytes = fs::read(file_path)?;
+            let content = String::from_utf8_lossy(&bytes);
+            gi.add_gitignore_content_tolerant(&base_dir, &content);
         }
         Ok(gi)
     }

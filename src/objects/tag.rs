@@ -54,25 +54,42 @@ impl Tag {
         let mut tag_name: Option<String> = None;
         let mut tagger: Option<Signature> = None;
 
-        for line in headers_section.lines() {
+        for line in headers_section.split('\n') {
             let (key, val) = line.split_once(' ').ok_or_else(|| {
                 MiniGitError::InvalidTag(format!("malformed header line '{line}'"))
             })?;
             match key {
                 "object" => {
+                    if object.is_some() {
+                        return Err(MiniGitError::InvalidTag("duplicate object header".into()));
+                    }
                     object = Some(Oid::from_hex(val).map_err(|_| {
                         MiniGitError::InvalidTag(format!("invalid object oid '{val}'"))
                     })?);
                 }
                 "type" => {
+                    if object_type.is_some() {
+                        return Err(MiniGitError::InvalidTag("duplicate type header".into()));
+                    }
                     object_type = Some(ObjectKind::parse(val).map_err(|_| {
                         MiniGitError::InvalidTag(format!("invalid object type '{val}'"))
                     })?);
                 }
                 "tag" => {
+                    if tag_name.is_some() {
+                        return Err(MiniGitError::InvalidTag("duplicate tag header".into()));
+                    }
+                    if val.contains('\r') {
+                        return Err(MiniGitError::InvalidTag(format!(
+                            "invalid CR byte in tag name '{val}'"
+                        )));
+                    }
                     tag_name = Some(val.to_string());
                 }
                 "tagger" => {
+                    if tagger.is_some() {
+                        return Err(MiniGitError::InvalidTag("duplicate tagger header".into()));
+                    }
                     tagger = Some(Signature::parse_value(val).map_err(|_| {
                         MiniGitError::InvalidTag(format!("invalid tagger '{val}'"))
                     })?);

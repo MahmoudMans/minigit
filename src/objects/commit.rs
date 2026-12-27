@@ -61,7 +61,7 @@ impl Commit {
         let mut extra_headers = Vec::new();
 
         // Handle multi-line extra headers (continuation lines begin with a space).
-        let mut lines = headers_section.lines().peekable();
+        let mut lines = headers_section.split('\n').peekable();
         while let Some(line) = lines.next() {
             let (key, val) = line.split_once(' ').ok_or_else(|| {
                 MiniGitError::InvalidCommit(format!("malformed header line '{line}'"))
@@ -78,6 +78,9 @@ impl Commit {
             }
             match key {
                 "tree" => {
+                    if tree.is_some() {
+                        return Err(MiniGitError::InvalidCommit("duplicate tree header".into()));
+                    }
                     tree = Some(Oid::from_hex(&full_val).map_err(|_| {
                         MiniGitError::InvalidCommit(format!("invalid tree oid '{full_val}'"))
                     })?);
@@ -89,11 +92,21 @@ impl Commit {
                     parents.push(parent);
                 }
                 "author" => {
+                    if author.is_some() {
+                        return Err(MiniGitError::InvalidCommit(
+                            "duplicate author header".into(),
+                        ));
+                    }
                     author = Some(Signature::parse_value(&full_val).map_err(|_| {
                         MiniGitError::InvalidCommit(format!("invalid author '{full_val}'"))
                     })?);
                 }
                 "committer" => {
+                    if committer.is_some() {
+                        return Err(MiniGitError::InvalidCommit(
+                            "duplicate committer header".into(),
+                        ));
+                    }
                     committer = Some(Signature::parse_value(&full_val).map_err(|_| {
                         MiniGitError::InvalidCommit(format!("invalid committer '{full_val}'"))
                     })?);

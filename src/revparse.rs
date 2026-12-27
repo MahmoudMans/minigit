@@ -41,7 +41,13 @@ pub fn revparse(repo: &Repository, store: &ObjectStore, spec: &str) -> Result<Oi
             }
             Modifier::Tilde(n) => {
                 oid = peel_to_commit(store, oid)?;
+                let mut seen = std::collections::HashSet::new();
                 for _ in 0..n {
+                    if !seen.insert(oid) {
+                        return Err(MiniGitError::InvalidRevision(format!(
+                            "cyclic commit parent chain for '{spec}'"
+                        )));
+                    }
                     let raw = store.read_object(oid)?;
                     let commit = Commit::parse(&raw.body)?;
                     oid = commit.parents.first().copied().ok_or_else(|| {

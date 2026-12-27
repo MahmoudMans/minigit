@@ -186,11 +186,14 @@ impl RefStore {
                 continue;
             }
             let Some((oid_str, ref_name)) = line.split_once(' ') else {
-                continue;
+                return Err(MiniGitError::InvalidRef(format!(
+                    "malformed packed-refs line '{line}'"
+                )));
             };
             let oid = Oid::from_hex(oid_str.trim())
                 .map_err(|_| MiniGitError::InvalidRef(format!("bad packed-refs line '{line}'")))?;
             let name = ref_name.trim().to_string();
+            validate_ref_name(&name)?;
             map.insert(name.clone(), (oid, None));
             last_ref = Some(name);
         }
