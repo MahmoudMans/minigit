@@ -16,3 +16,5 @@ Concise log of pragmatic defaults for details not pinned in `SPEC.md`.
 | D10 | Abbreviated OIDs | Minimum prefix length is `4` lowercase hex characters. Search both loose objects and packfiles; fail cleanly on ambiguous prefixes. |
 | D11 | Checkout dirty-tree guard | When `target_tree != current_tree`, refuse checkout before touching disk if any entry is unmerged, staged, or unstaged, or if any target path would overwrite an untracked file or collide with a file/dir. |
 | D12 | Unified diff hunk ranges | Omit `,1` when hunk line count is `1` (`@@ -1 +1 @@`) and emit `0,0` when count is `0` (`@@ -0,0 +1,2 @@`), matching `git diff --no-ext-diff --no-color`. |
+| D13 | `ls-tree` & `status --short` scope | `ls-tree` always prints full paths relative to the target tree (even when invoked from a subdirectory), and `status --short` lists individual untracked files (equivalent to `git status --porcelain -uall`). |
+| D14 | Detached `HEAD` label | Without a reflog, `status` and `branch` display detached `HEAD` using `oid.short(7)` (`HEAD detached at <short7>`) rather than remembering the tag/revname used at checkout. |
