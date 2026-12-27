@@ -243,6 +243,9 @@ impl PackFile {
                 self.decode_at_offset(entry.offset, 0, &mut visiting, None, Some(&valid_offsets))?;
             let start_u = usize::try_from(entry.offset)
                 .map_err(|_| MiniGitError::CorruptPack("entry offset overflow".into()))?;
+            let (_, entry_size, _) = parse_entry_header(&self.data, start_u)?;
+            let size = usize::try_from(entry_size)
+                .map_err(|_| MiniGitError::CorruptPack("entry size overflow".into()))?;
             let entry_bytes = self
                 .data
                 .get(start_u..raw_end)
@@ -273,7 +276,7 @@ impl PackFile {
             results.push(VerifyEntry {
                 oid: entry.oid,
                 kind: raw.kind,
-                size: raw.body.len(),
+                size,
                 size_in_pack,
                 offset: entry.offset,
                 depth,
