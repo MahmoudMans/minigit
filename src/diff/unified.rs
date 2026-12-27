@@ -18,6 +18,13 @@ pub fn format_file_diff_bytes(input: &FileDiffInput<'_>, context: usize) -> Vec<
     match (input.old, input.new) {
         (None, None) => Vec::new(),
         (Some((om, oo, ob)), Some((nm, no, nb))) if om == nm && oo == no && ob == nb => Vec::new(),
+        (Some((om, oo, ob)), Some((nm, no, nb)))
+            if (om == TreeMode::Symlink) != (nm == TreeMode::Symlink) =>
+        {
+            let mut out = render_diff(input.path, Some((om, oo, ob)), None, context);
+            out.extend_from_slice(&render_diff(input.path, None, Some((nm, no, nb)), context));
+            out
+        }
         (old, new) => render_diff(input.path, old, new, context),
     }
 }
