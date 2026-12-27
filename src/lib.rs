@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod diff;
 pub mod error;
 pub mod ignore;
 pub mod index;

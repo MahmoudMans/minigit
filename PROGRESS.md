@@ -22,7 +22,7 @@
 
 ## M4 — Myers Diff Engine & Unified Formatter
 
-- [ ] `M4.1` `feat(diff): implement Myers O(ND) shortest edit script over byte slices with fast paths`
+- [x] `M4.1` `feat(diff): implement Myers O(ND) shortest edit script over byte slices with fast paths` — Added zero-panic `myers_ses`/`diff_lines`/`split_lines_keep_newline` with prefix/suffix fast paths and 80-case DP fuzz test.
 - [ ] `M4.2` `feat(diff): implement unified formatter, binary check, diff CLI, and tests/myers_diff.rs`
 
 ## M5 — 3-Way Merge Engine & Conflict Resolution
