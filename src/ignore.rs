@@ -65,42 +65,46 @@ impl GitIgnore {
         }
     }
 
-    /// Load root and nested `.gitignore` files present inside `worktree`.
-    /// `.git/` is always skipped.
+    /// Load root and nested `.gitignore` files present inside `worktree` using top-down BFS,
+    /// pruning `.git/` and already-ignored directories immediately.
     pub fn load_from_worktree(worktree: &Path) -> Result<Self> {
-        let mut gi = Self::new();
-        // Collect `.gitignore` paths sorted shallowest-first so parent rules apply before nested rules.
-        let mut paths = Vec::new();
-        let walker = WalkDir::new(worktree).into_iter().filter_entry(|e| {
-            let is_dotgit = e
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(".git"));
-            !(e.depth() > 0 && is_dotgit)
-        });
-        for entry in walker {
-            let entry = entry.map_err(|e| MiniGitError::Io(e.into()))?;
-            if entry.file_type().is_file() && entry.file_name() == ".gitignore" {
-                let rel_parent = entry
-                    .path()
-                    .parent()
-                    .and_then(|p| p.strip_prefix(worktree).ok())
-                    .map(path_to_forward_slash)
-                    .unwrap_or_default();
-                paths.push((rel_parent, entry.path().to_path_buf()));
-            }
-        }
-        paths.sort_by(|a, b| {
-            a.0.matches('/')
-                .count()
-                .cmp(&b.0.matches('/').count())
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        use std::collections::VecDeque;
+        use std::path::PathBuf;
 
-        for (base_dir, file_path) in paths {
-            let bytes = fs::read(file_path)?;
-            let content = String::from_utf8_lossy(&bytes);
-            gi.add_gitignore_content_tolerant(&base_dir, &content);
+        let mut gi = Self::new();
+        let mut queue: VecDeque<(String, PathBuf)> = VecDeque::new();
+        queue.push_back((String::new(), worktree.to_path_buf()));
+
+        while let Some((rel_dir, full_dir)) = queue.pop_front() {
+            let gi_path = full_dir.join(".gitignore");
+            if gi_path.is_file() {
+                let bytes = fs::read(&gi_path)?;
+                let content = String::from_utf8_lossy(&bytes);
+                gi.add_gitignore_content_tolerant(&rel_dir, &content);
+            }
+
+            let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+            for entry in fs::read_dir(&full_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+                let child_rel = if rel_dir.is_empty() {
+                    name
+                } else {
+                    format!("{rel_dir}/{name}")
+                };
+                if gi.is_ignored(&child_rel, true) {
+                    continue;
+                }
+                subdirs.push((child_rel, entry.path()));
+            }
+            subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+            queue.extend(subdirs);
         }
         Ok(gi)
     }

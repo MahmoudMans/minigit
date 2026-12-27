@@ -102,8 +102,7 @@ pub fn cmd_add(cwd: &Path, paths: &[PathBuf]) -> Result<()> {
                 }
             }
             for f in to_stage {
-                stage_file(&repo, &store, &mut index, &f)?;
-                changed = true;
+                changed |= stage_file(&repo, &store, &mut index, &f)?;
             }
             continue;
         }
@@ -139,8 +138,7 @@ pub fn cmd_add(cwd: &Path, paths: &[PathBuf]) -> Result<()> {
                     changed = true;
                 }
                 for f in to_stage {
-                    stage_file(&repo, &store, &mut index, &f)?;
-                    changed = true;
+                    changed |= stage_file(&repo, &store, &mut index, &f)?;
                 }
             }
             Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
@@ -151,8 +149,7 @@ pub fn cmd_add(cwd: &Path, paths: &[PathBuf]) -> Result<()> {
                         reason: "path is ignored by .gitignore".into(),
                     });
                 }
-                stage_file(&repo, &store, &mut index, &rel)?;
-                changed = true;
+                changed |= stage_file(&repo, &store, &mut index, &rel)?;
             }
             Ok(_) | Err(_) => {
                 // Allow `minigit add <deleted_file_or_dir>` to stage deletions.
@@ -185,13 +182,26 @@ pub fn cmd_add(cwd: &Path, paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn stage_file(repo: &Repository, store: &ObjectStore, index: &mut Index, rel: &str) -> Result<()> {
+fn stage_file(
+    repo: &Repository,
+    store: &ObjectStore,
+    index: &mut Index,
+    rel: &str,
+) -> Result<bool> {
     let full = repo.worktree().join(rel);
+    let meta = fs::symlink_metadata(&full)?;
+    let existing = index.entries_for_path(rel);
+    if existing.len() == 1 {
+        let e = existing[0];
+        if e.stage() == 0 && e.matches_stat(&meta) && !e.is_racy(index.file_mtime_sec) {
+            return Ok(false);
+        }
+    }
     let (data, _mode, meta) = read_worktree_blob(&full)?;
     let oid = store.write_object(ObjectKind::Blob, &data)?;
     let entry = IndexEntry::from_metadata(rel, oid, &meta, 0);
     index.set_resolved(entry);
-    Ok(())
+    Ok(true)
 }
 
 pub fn cmd_rm(cwd: &Path, cached: bool, paths: &[PathBuf]) -> Result<()> {

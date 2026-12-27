@@ -80,7 +80,7 @@ impl ObjectStore {
 
         let mut tmp = NamedTempFile::new_in(shard_dir)?;
         tmp.write_all(&compressed)?;
-        tmp.as_file().sync_all()?;
+        tmp.flush()?;
 
         match tmp.persist_noclobber(&dest) {
             Ok(_) => Ok(oid),

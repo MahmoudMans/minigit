@@ -420,20 +420,65 @@ impl Index {
             .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.stage().cmp(&b.stage())));
     }
 
-    /// Insert or replace an entry matching `(path, stage)`.
+    /// Insert or replace an entry matching `(path, stage)` while keeping `entries` sorted.
     pub fn upsert(&mut self, entry: IndexEntry) {
         let stage = entry.stage();
-        self.entries
-            .retain(|e| !(e.path == entry.path && e.stage() == stage));
-        self.entries.push(entry);
-        self.sort();
+        match self
+            .entries
+            .binary_search_by(|e| e.path.cmp(&entry.path).then_with(|| e.stage().cmp(&stage)))
+        {
+            Ok(idx) => {
+                self.entries[idx] = entry;
+            }
+            Err(idx) => {
+                self.entries.insert(idx, entry);
+            }
+        }
     }
 
     /// Replace all stages (0..=3) for `path` — and any conflicting directory/file paths —
-    /// with a single stage-0 entry.
+    /// with a single stage-0 entry while keeping `entries` sorted.
     pub fn set_resolved(&mut self, mut entry: IndexEntry) {
         entry.set_stage(0);
         let new_path = entry.path.clone();
+
+        // Fast path: replace an existing stage-0 entry in place when no adjacent conflict exists.
+        if let Ok(idx) = self
+            .entries
+            .binary_search_by(|e| e.path.cmp(&new_path).then_with(|| e.stage().cmp(&0)))
+        {
+            let has_same_prev = idx
+                .checked_sub(1)
+                .and_then(|i| self.entries.get(i))
+                .is_some_and(|e| e.path == new_path);
+            let has_conflict_next = self.entries.get(idx + 1).is_some_and(|e| {
+                e.path == new_path
+                    || (e.path.len() > new_path.len()
+                        && e.path.starts_with(&new_path)
+                        && e.path.get(new_path.len()) == Some(&b'/'))
+            });
+            let mut has_ancestor_file = false;
+            for (pos, &b) in new_path.iter().enumerate() {
+                if b == b'/' {
+                    let anc = &new_path[..pos];
+                    if self
+                        .entries
+                        .binary_search_by(|e| {
+                            e.path.as_slice().cmp(anc).then_with(|| e.stage().cmp(&0))
+                        })
+                        .is_ok()
+                    {
+                        has_ancestor_file = true;
+                        break;
+                    }
+                }
+            }
+            if !has_same_prev && !has_conflict_next && !has_ancestor_file {
+                self.entries[idx] = entry;
+                return;
+            }
+        }
+
         self.entries.retain(|e| {
             if e.path == new_path {
                 return false;
@@ -454,8 +499,11 @@ impl Index {
             }
             true
         });
-        self.entries.push(entry);
-        self.sort();
+        let insert_at = self
+            .entries
+            .binary_search_by(|e| e.path.cmp(&new_path).then_with(|| e.stage().cmp(&0)))
+            .unwrap_or_else(|i| i);
+        self.entries.insert(insert_at, entry);
     }
 
     /// Remove all entries (all stages) matching `path`. Returns `true` if anything was removed.
@@ -468,9 +516,11 @@ impl Index {
 
     pub fn find_stage0(&self, path: &str) -> Option<&IndexEntry> {
         let bytes = path.as_bytes();
-        self.entries
-            .iter()
-            .find(|e| e.path == bytes && e.stage() == 0)
+        let idx = self
+            .entries
+            .binary_search_by(|e| e.path.as_slice().cmp(bytes).then_with(|| e.stage().cmp(&0)))
+            .ok()?;
+        self.entries.get(idx)
     }
 
     pub fn entries_for_path(&self, path: &str) -> Vec<&IndexEntry> {
