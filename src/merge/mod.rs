@@ -131,7 +131,7 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
                         path: path.clone(),
                         mode,
                         oid,
-                        creating: true,
+                        creating: o.is_none(),
                     });
                     index_plan.push((path, mode, oid, 0));
                 }
