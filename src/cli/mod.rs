@@ -144,6 +144,14 @@ pub enum Command {
         /// Target revision (defaults to HEAD)
         target: Option<String>,
     },
+    /// Switch branches or restore working tree to a commit
+    Checkout {
+        /// Create a new branch and switch to it
+        #[arg(short = 'b')]
+        new_branch: Option<String>,
+        /// Target branch, tag, or commit
+        target: Option<String>,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -210,5 +218,8 @@ pub fn run(cli: Cli) -> Result<()> {
             name.as_deref(),
             target.as_deref(),
         ),
+        Command::Checkout { new_branch, target } => {
+            porcelain::cmd_checkout(&cwd, new_branch.as_deref(), target.as_deref())
+        }
     }
 }

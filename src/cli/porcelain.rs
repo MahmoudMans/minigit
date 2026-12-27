@@ -737,3 +737,197 @@ pub fn cmd_tag(
     refs.write_ref(&full_ref, ref_oid)?;
     Ok(())
 }
+
+/// Safely replace the working tree and index from `current_tree` to `target_tree`.
+/// Runs strict pre-flight dirty-tree and untracked-overwrite checks before modifying disk.
+pub fn checkout_tree_safely(
+    repo: &Repository,
+    store: &ObjectStore,
+    current_tree: Option<Oid>,
+    target_tree: Oid,
+) -> Result<()> {
+    let index = Index::load(&repo.index_path())?;
+    if index.has_unmerged() {
+        return Err(MiniGitError::CheckoutAborted(
+            "index has unmerged entries; resolve conflicts first".into(),
+        ));
+    }
+
+    if current_tree == Some(target_tree) {
+        return Ok(());
+    }
+
+    let status = compute_status(repo)?;
+    if !status.staged.is_empty() || !status.unstaged.is_empty() || !status.unmerged.is_empty() {
+        return Err(MiniGitError::CheckoutAborted(
+            "your local changes would be overwritten by checkout; commit or discard them first"
+                .into(),
+        ));
+    }
+
+    let current_map = match current_tree {
+        Some(t) => flatten_tree(store, t)?,
+        None => BTreeMap::new(),
+    };
+    let target_map = flatten_tree(store, target_tree)?;
+
+    // Pre-flight check for untracked file / directory collisions before touching disk.
+    for path in target_map.keys() {
+        if current_map.contains_key(path) {
+            continue;
+        }
+        let full = repo.worktree().join(path);
+        if fs::symlink_metadata(&full).is_ok() {
+            return Err(MiniGitError::CheckoutAborted(format!(
+                "untracked working tree file '{path}' would be overwritten by checkout"
+            )));
+        }
+        // Check no ancestor of `path` is an untracked regular file or symlink.
+        let mut ancestor = repo.worktree().to_path_buf();
+        let parts: Vec<&str> = path.split('/').collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            ancestor.push(part);
+            if let Ok(meta) = fs::symlink_metadata(&ancestor) {
+                if !meta.file_type().is_dir() {
+                    let anc_rel = repo.rel_path(&ancestor).unwrap_or_default();
+                    if !current_map.contains_key(&anc_rel) {
+                        return Err(MiniGitError::CheckoutAborted(format!(
+                            "untracked file '{anc_rel}' blocks directory for '{path}'"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 1: Delete tracked files absent in target tree and prune empty parent directories.
+    for path in current_map.keys() {
+        if !target_map.contains_key(path) {
+            let full = repo.worktree().join(path);
+            if fs::symlink_metadata(&full).is_ok() {
+                fs::remove_file(&full)?;
+                if let Some(parent) = full.parent() {
+                    prune_empty_dirs(repo.worktree(), parent);
+                }
+            }
+        }
+    }
+
+    // Step 2: Materialize new or changed entries preserving modes (0o755, 0o644) and symlinks.
+    let mut new_index = Index::new();
+    for (path, (mode, oid)) in &target_map {
+        let full = repo.worktree().join(path);
+        let unchanged =
+            current_map.get(path) == Some(&(*mode, *oid)) && fs::symlink_metadata(&full).is_ok();
+        if !unchanged {
+            write_worktree_entry(repo.worktree(), path, *mode, *oid, store)?;
+        }
+        let meta = fs::symlink_metadata(&full)?;
+        new_index.upsert(IndexEntry::from_metadata(path, *oid, &meta, 0));
+    }
+
+    new_index.write_atomic(&repo.index_path())?;
+    Ok(())
+}
+
+pub fn write_worktree_entry(
+    worktree: &Path,
+    rel_path: &str,
+    mode: TreeMode,
+    oid: Oid,
+    store: &ObjectStore,
+) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let raw = store.read_object(oid)?;
+    let full = worktree.join(rel_path);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(existing) = fs::symlink_metadata(&full) {
+        if existing.file_type().is_dir() {
+            fs::remove_dir_all(&full)?;
+        } else {
+            fs::remove_file(&full)?;
+        }
+    }
+    match mode {
+        TreeMode::Symlink => {
+            let target = std::ffi::OsStr::from_bytes(&raw.body);
+            std::os::unix::fs::symlink(target, &full)?;
+        }
+        TreeMode::Executable => {
+            fs::write(&full, &raw.body)?;
+            let mut perms = fs::metadata(&full)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&full, perms)?;
+        }
+        TreeMode::Regular => {
+            fs::write(&full, &raw.body)?;
+            let mut perms = fs::metadata(&full)?.permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&full, perms)?;
+        }
+        TreeMode::Directory => {
+            return Err(MiniGitError::InvalidTree(format!(
+                "cannot write directory entry '{rel_path}' as file"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_checkout(cwd: &Path, new_branch: Option<&str>, target: Option<&str>) -> Result<()> {
+    let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let refs = RefStore::new(repo.git_dir().to_path_buf());
+
+    let target_spec = match (new_branch, target) {
+        (_, Some(t)) => t,
+        (Some(_), None) => "HEAD",
+        (None, None) => {
+            return Err(MiniGitError::InvalidArgument(
+                "checkout requires a target branch, tag, or commit".into(),
+            ));
+        }
+    };
+
+    if let Some(branch) = new_branch {
+        crate::repo::validate_branch_name(branch)?;
+        let ref_name = format!("refs/heads/{branch}");
+        if refs.read_ref(&ref_name)?.is_some() {
+            return Err(MiniGitError::BranchError(format!(
+                "a branch named '{branch}' already exists"
+            )));
+        }
+    }
+
+    let (_, current_head_oid) = refs.resolve_head()?;
+    let current_tree = match current_head_oid {
+        Some(oid) => Some(crate::revparse::peel_to_tree(&store, oid)?),
+        None => None,
+    };
+
+    let branch_ref = format!("refs/heads/{target_spec}");
+    let is_existing_branch = refs.read_ref(&branch_ref)?.is_some();
+    let target_oid = crate::revparse::revparse(&repo, &store, target_spec)?;
+    let target_commit = crate::revparse::peel_to_commit(&store, target_oid)?;
+    let target_tree = crate::revparse::peel_to_tree(&store, target_commit)?;
+
+    checkout_tree_safely(&repo, &store, current_tree, target_tree)?;
+
+    if let Some(branch) = new_branch {
+        let ref_name = format!("refs/heads/{branch}");
+        refs.write_ref(&ref_name, target_commit)?;
+        refs.write_head_symbolic(&ref_name)?;
+        println!("Switched to a new branch '{branch}'");
+    } else if is_existing_branch {
+        refs.write_head_symbolic(&branch_ref)?;
+        println!("Switched to branch '{target_spec}'");
+    } else {
+        refs.write_head_detached(target_commit)?;
+        println!("HEAD is now at {}", target_commit.short(7));
+    }
+    Ok(())
+}

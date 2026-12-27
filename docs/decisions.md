@@ -14,3 +14,4 @@ Concise log of pragmatic defaults for details not pinned in `SPEC.md`.
 | D08 | File modes | Track only `100644` (regular), `100755` (executable), `120000` (symlink), and `40000` (tree directory — never `040000`). |
 | D09 | Index v2 extensions | Skip unknown optional extensions whose 4-byte signature starts with an ASCII uppercase byte (`A`–`Z`); fail cleanly on unknown lowercase-initial required extensions or truncated length fields. |
 | D10 | Abbreviated OIDs | Minimum prefix length is `4` lowercase hex characters. Search both loose objects and packfiles; fail cleanly on ambiguous prefixes. |
+| D11 | Checkout dirty-tree guard | When `target_tree != current_tree`, refuse checkout before touching disk if any entry is unmerged, staged, or unstaged, or if any target path would overwrite an untracked file or collide with a file/dir. |
