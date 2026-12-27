@@ -5,20 +5,40 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-pub fn hash_object(cwd: &Path, file: &Path, kind_str: &str, write: bool) -> Result<()> {
+pub fn hash_object(
+    cwd: &Path,
+    file: Option<&Path>,
+    stdin: bool,
+    kind_str: &str,
+    write: bool,
+) -> Result<()> {
     let kind = ObjectKind::parse(kind_str)
         .map_err(|_| MiniGitError::InvalidArgument(format!("invalid object type '{kind_str}'")))?;
-    let data = if file == Path::new("-") {
+    if stdin && file.is_some() {
+        return Err(MiniGitError::InvalidArgument(
+            "cannot specify both --stdin and a file".into(),
+        ));
+    }
+    if !stdin && file.is_none() {
+        return Err(MiniGitError::InvalidArgument(
+            "hash-object requires <file> or --stdin".into(),
+        ));
+    }
+    let data = if stdin || file == Some(Path::new("-")) {
         let mut buf = Vec::new();
         io::stdin().read_to_end(&mut buf)?;
         buf
-    } else {
+    } else if let Some(file) = file {
         let path = if file.is_absolute() {
             file.to_path_buf()
         } else {
             cwd.join(file)
         };
         fs::read(path)?
+    } else {
+        return Err(MiniGitError::InvalidArgument(
+            "hash-object requires <file> or --stdin".into(),
+        ));
     };
 
     let oid = if write {
@@ -232,9 +252,11 @@ pub fn verify_pack(cwd: &Path, path: &Path, verbose: bool) -> Result<()> {
             }
         }
         let non_delta = entries.iter().filter(|e| e.depth == 0).count();
-        println!("non delta: {non_delta} objects");
+        let nd_word = if non_delta == 1 { "object" } else { "objects" };
+        println!("non delta: {non_delta} {nd_word}");
         for (depth, count) in chain_counts {
-            println!("chain length = {depth}: {count} objects");
+            let word = if count == 1 { "object" } else { "objects" };
+            println!("chain length = {depth}: {count} {word}");
         }
         println!("{}: ok", pack.pack_path().display());
     }

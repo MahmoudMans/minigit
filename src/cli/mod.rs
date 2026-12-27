@@ -37,8 +37,11 @@ pub enum Command {
         /// Specify the object type (blob, tree, commit, tag)
         #[arg(short = 't', default_value = "blob")]
         kind: String,
+        /// Read object from stdin
+        #[arg(long = "stdin")]
+        stdin: bool,
         /// File to hash (or '-' for stdin)
-        file: PathBuf,
+        file: Option<PathBuf>,
     },
     /// Provide content or type and size information for repository objects
     #[command(name = "cat-file")]
@@ -98,6 +101,9 @@ pub enum Command {
         /// Only remove from the index
         #[arg(long = "cached")]
         cached: bool,
+        /// Allow recursive removal when a leading directory name is given
+        #[arg(short = 'r')]
+        recursive: bool,
         /// Files or directories to remove
         paths: Vec<PathBuf>,
     },
@@ -135,10 +141,8 @@ pub enum Command {
         /// Force delete a branch regardless of merge status
         #[arg(short = 'D', conflicts_with = "delete")]
         force_delete: bool,
-        /// Branch name to create or delete
-        name: Option<String>,
-        /// Start point revision (defaults to HEAD)
-        start_point: Option<String>,
+        /// Branch name(s) to create or delete, and optional start point when creating
+        args: Vec<String>,
     },
     /// Create or list tags
     Tag {
@@ -192,16 +196,27 @@ pub fn run(cli: Cli) -> Result<()> {
             initial_branch,
             path,
         } => {
+            let existed = path.join(".git").join("HEAD").exists();
             let repo = Repository::init(&path, initial_branch.as_deref())?;
-            println!(
-                "Initialized empty Git repository in {}/",
-                repo.git_dir().display()
-            );
+            if existed {
+                println!(
+                    "Reinitialized existing Git repository in {}/",
+                    repo.git_dir().display()
+                );
+            } else {
+                println!(
+                    "Initialized empty Git repository in {}/",
+                    repo.git_dir().display()
+                );
+            }
             Ok(())
         }
-        Command::HashObject { write, kind, file } => {
-            plumbing::hash_object(&cwd, &file, &kind, write)
-        }
+        Command::HashObject {
+            write,
+            kind,
+            stdin,
+            file,
+        } => plumbing::hash_object(&cwd, file.as_deref(), stdin, &kind, write),
         Command::CatFile {
             pretty,
             show_type,
@@ -217,7 +232,11 @@ pub fn run(cli: Cli) -> Result<()> {
         } => plumbing::commit_tree(&cwd, &tree, &parents, &message),
         Command::VerifyPack { verbose, path } => plumbing::verify_pack(&cwd, &path, verbose),
         Command::Add { paths } => porcelain::cmd_add(&cwd, &paths),
-        Command::Rm { cached, paths } => porcelain::cmd_rm(&cwd, cached, &paths),
+        Command::Rm {
+            cached,
+            recursive: _,
+            paths,
+        } => porcelain::cmd_rm(&cwd, cached, &paths),
         Command::Commit { message } => porcelain::cmd_commit(&cwd, message.as_deref()),
         Command::Status { short } => porcelain::cmd_status(&cwd, short),
         Command::Log {
@@ -229,15 +248,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Branch {
             delete,
             force_delete,
-            name,
-            start_point,
-        } => porcelain::cmd_branch(
-            &cwd,
-            delete,
-            force_delete,
-            name.as_deref(),
-            start_point.as_deref(),
-        ),
+            args,
+        } => porcelain::cmd_branch(&cwd, delete, force_delete, &args),
         Command::Tag {
             annotated,
             message,

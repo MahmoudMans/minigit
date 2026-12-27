@@ -315,6 +315,7 @@ pub fn validate_branch_name(name: &str) -> Result<()> {
         || name.contains("//")
         || name.contains("@{")
         || name == "@"
+        || name == "HEAD"
         || name.chars().any(|c| {
             c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
         })
@@ -756,5 +757,6 @@ mod tests {
         assert!(validate_branch_name("../escape").is_err());
         assert!(validate_branch_name("foo.lock").is_err());
         assert!(validate_branch_name("a b").is_err());
+        assert!(validate_branch_name("HEAD").is_err());
     }
 }

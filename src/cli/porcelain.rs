@@ -155,15 +155,26 @@ pub fn cmd_add(cwd: &Path, paths: &[PathBuf]) -> Result<()> {
                 changed = true;
             }
             Ok(_) | Err(_) => {
-                // Allow `minigit add deleted_file` to stage deletions.
-                if index.remove_path(&rel) {
-                    changed = true;
-                } else {
+                // Allow `minigit add <deleted_file_or_dir>` to stage deletions.
+                let prefix = format!("{rel}/");
+                let matched: Vec<String> = index
+                    .entries
+                    .iter()
+                    .filter_map(|e| e.path_str().ok().map(str::to_string))
+                    .filter(|p| p == &rel || p.starts_with(&prefix))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if matched.is_empty() {
                     return Err(MiniGitError::InvalidPath {
                         path: raw.clone(),
                         reason: "pathspec did not match any files".into(),
                     });
                 }
+                for p in matched {
+                    index.remove_path(&p);
+                }
+                changed = true;
             }
         }
     }
@@ -330,6 +341,12 @@ pub fn cmd_commit(cwd: &Path, message: Option<&str>) -> Result<()> {
         },
     };
 
+    if final_msg.trim().is_empty() {
+        return Err(MiniGitError::InvalidCommit(
+            "aborting commit due to empty commit message".into(),
+        ));
+    }
+
     let mut flat = Vec::with_capacity(index.entries.len());
     for entry in &index.entries {
         flat.push((entry.path_str()?.to_string(), entry.tree_mode()?, entry.oid));
@@ -392,6 +409,7 @@ pub fn cmd_commit(cwd: &Path, message: Option<&str>) -> Result<()> {
 #[derive(Debug, Default)]
 pub struct StatusReport {
     pub branch: String,
+    pub is_detached: bool,
     pub staged: Vec<(char, String)>,
     pub unstaged: Vec<(char, String)>,
     pub unmerged: Vec<(String, String)>,
@@ -405,6 +423,7 @@ pub fn compute_status(repo: &Repository) -> Result<StatusReport> {
     let refs = RefStore::new(repo.git_dir().to_path_buf());
     let (head_sym, head_oid) = refs.resolve_head()?;
 
+    let is_detached = head_sym.is_none() && head_oid.is_some();
     let branch = match &head_sym {
         Some(r) => r.strip_prefix("refs/heads/").unwrap_or(r).to_string(),
         None => match head_oid {
@@ -446,6 +465,7 @@ pub fn compute_status(repo: &Repository) -> Result<StatusReport> {
 
     let mut report = StatusReport {
         branch,
+        is_detached,
         ..Default::default()
     };
 
@@ -470,7 +490,13 @@ pub fn compute_status(repo: &Repository) -> Result<StatusReport> {
             None => report.staged.push(('A', path.clone())),
             Some((head_mode, head_oid)) => {
                 if *head_mode != idx_mode || *head_oid != entry.oid {
-                    report.staged.push(('M', path.clone()));
+                    let code =
+                        if (*head_mode == TreeMode::Symlink) != (idx_mode == TreeMode::Symlink) {
+                            'T'
+                        } else {
+                            'M'
+                        };
+                    report.staged.push((code, path.clone()));
                 }
             }
         }
@@ -491,16 +517,28 @@ pub fn compute_status(repo: &Repository) -> Result<StatusReport> {
                 report.unstaged.push(('D', path.clone()));
             }
             Ok(meta) => {
-                let modified = if entry.matches_stat(&meta) && !entry.is_racy(index.file_mtime_sec)
+                let idx_mode = entry.tree_mode()?;
+                let status_code = if entry.matches_stat(&meta)
+                    && !entry.is_racy(index.file_mtime_sec)
                 {
-                    false
+                    None
                 } else {
                     let (data, wt_mode, _) = read_worktree_blob(&full)?;
                     let wt_oid = Oid::hash_object(ObjectKind::Blob, &data);
-                    wt_mode != entry.tree_mode()? || wt_oid != entry.oid
+                    if wt_mode != idx_mode || wt_oid != entry.oid {
+                        let code =
+                            if (wt_mode == TreeMode::Symlink) != (idx_mode == TreeMode::Symlink) {
+                                'T'
+                            } else {
+                                'M'
+                            };
+                        Some(code)
+                    } else {
+                        None
+                    }
                 };
-                if modified {
-                    report.unstaged.push(('M', path.clone()));
+                if let Some(code) = status_code {
+                    report.unstaged.push((code, path.clone()));
                 }
             }
         }
@@ -560,7 +598,11 @@ pub fn cmd_status(cwd: &Path, short: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("On branch {}", report.branch);
+    if report.is_detached {
+        println!("{}", report.branch);
+    } else {
+        println!("On branch {}", report.branch);
+    }
     if report.staged.is_empty()
         && report.unstaged.is_empty()
         && report.unmerged.is_empty()
@@ -576,6 +618,7 @@ pub fn cmd_status(cwd: &Path, short: bool) -> Result<()> {
                 'A' => "new file:",
                 'M' => "modified:",
                 'D' => "deleted:",
+                'T' => "typechange:",
                 _ => "changed:",
             };
             println!("\t{label:<12} {p}");
@@ -593,6 +636,7 @@ pub fn cmd_status(cwd: &Path, short: bool) -> Result<()> {
             let label = match c {
                 'M' => "modified:",
                 'D' => "deleted:",
+                'T' => "typechange:",
                 _ => "changed:",
             };
             println!("\t{label:<12} {p}");
@@ -717,61 +761,88 @@ pub fn cmd_log(
     Ok(())
 }
 
-pub fn cmd_branch(
-    cwd: &Path,
-    delete: bool,
-    force_delete: bool,
-    name: Option<&str>,
-    start_point: Option<&str>,
-) -> Result<()> {
+pub fn cmd_branch(cwd: &Path, delete: bool, force_delete: bool, args: &[String]) -> Result<()> {
     let repo = Repository::discover(cwd)?;
     let store = ObjectStore::new(repo.objects_dir());
     let refs = RefStore::new(repo.git_dir().to_path_buf());
 
     if delete || force_delete {
-        let branch_name = name
-            .ok_or_else(|| MiniGitError::BranchError("branch name required for deletion".into()))?;
-        let current = refs.current_branch()?;
-        if current.as_deref() == Some(branch_name) {
-            return Err(MiniGitError::BranchError(format!(
-                "cannot delete checked-out branch '{branch_name}'"
-            )));
+        if args.is_empty() {
+            return Err(MiniGitError::BranchError(
+                "branch name required for deletion".into(),
+            ));
         }
-        let full_ref = format!("refs/heads/{branch_name}");
-        let target_oid = refs.read_ref(&full_ref)?.ok_or_else(|| {
-            MiniGitError::BranchError(format!("branch '{branch_name}' not found"))
-        })?;
-        if delete && !force_delete {
+        let current = refs.current_branch()?;
+        let head_commit = if delete && !force_delete {
             let (_, head_oid) = refs.resolve_head()?;
-            let head_commit = head_oid.ok_or_else(|| {
+            Some(head_oid.ok_or_else(|| {
                 MiniGitError::BranchError("cannot verify merge status on unborn HEAD".into())
-            })?;
-            if !crate::merge::is_ancestor(&store, target_oid, head_commit)? {
+            })?)
+        } else {
+            None
+        };
+        let mut to_delete: Vec<(&str, String, Oid)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for branch_name in args {
+            if !seen.insert(branch_name.as_str()) {
+                continue;
+            }
+            if current.as_deref() == Some(branch_name.as_str()) {
                 return Err(MiniGitError::BranchError(format!(
-                    "branch '{branch_name}' is not fully merged (use -D to force delete)"
+                    "cannot delete checked-out branch '{branch_name}'"
                 )));
             }
+            let full_ref = format!("refs/heads/{branch_name}");
+            let target_oid = refs.read_ref(&full_ref)?.ok_or_else(|| {
+                MiniGitError::BranchError(format!("branch '{branch_name}' not found"))
+            })?;
+            if let Some(hc) = head_commit {
+                if !crate::merge::is_ancestor(&store, target_oid, hc)? {
+                    return Err(MiniGitError::BranchError(format!(
+                        "branch '{branch_name}' is not fully merged (use -D to force delete)"
+                    )));
+                }
+            }
+            to_delete.push((branch_name.as_str(), full_ref, target_oid));
         }
-        refs.delete_ref(&full_ref)?;
-        println!(
-            "Deleted branch {branch_name} (was {}).",
-            target_oid.short(7)
-        );
+        for (branch_name, full_ref, target_oid) in to_delete {
+            refs.delete_ref(&full_ref)?;
+            println!(
+                "Deleted branch {branch_name} (was {}).",
+                target_oid.short(7)
+            );
+        }
         return Ok(());
     }
 
-    let Some(branch_name) = name else {
-        let current = refs.current_branch()?;
+    if args.is_empty() {
+        let (head_sym, head_oid) = refs.resolve_head()?;
+        let current = head_sym
+            .as_deref()
+            .and_then(|r| r.strip_prefix("refs/heads/"));
+        if head_sym.is_none() {
+            if let Some(oid) = head_oid {
+                println!("* (HEAD detached at {})", oid.short(7));
+            }
+        }
         for b in refs.list_branches()?.keys() {
-            if current.as_deref() == Some(b.as_str()) {
+            if current == Some(b.as_str()) {
                 println!("* {b}");
             } else {
                 println!("  {b}");
             }
         }
         return Ok(());
-    };
+    }
 
+    if args.len() > 2 {
+        return Err(MiniGitError::InvalidArgument(
+            "branch accepts at most <name> [<start-point>]".into(),
+        ));
+    }
+
+    let branch_name = args[0].as_str();
+    let start_point = args.get(1).map(String::as_str);
     crate::repo::validate_branch_name(branch_name)?;
     let full_ref = format!("refs/heads/{branch_name}");
     if refs.read_ref(&full_ref)?.is_some() {
@@ -798,6 +869,11 @@ pub fn cmd_tag(
     let refs = RefStore::new(repo.git_dir().to_path_buf());
 
     let Some(tag_name) = name else {
+        if annotated || message.is_some() {
+            return Err(MiniGitError::TagError(
+                "tag name required with -a or -m".into(),
+            ));
+        }
         for t in refs.list_tags()?.keys() {
             println!("{t}");
         }
@@ -1011,7 +1087,7 @@ pub fn cmd_checkout(cwd: &Path, new_branch: Option<&str>, target: Option<&str>) 
         }
     }
 
-    let (_, current_head_oid) = refs.resolve_head()?;
+    let (current_head_sym, current_head_oid) = refs.resolve_head()?;
 
     // Support `minigit checkout -b <new>` on an unborn repository.
     if let (Some(branch), None, None) = (new_branch, target, current_head_oid) {
@@ -1054,6 +1130,9 @@ pub fn cmd_checkout(cwd: &Path, new_branch: Option<&str>, target: Option<&str>) 
         refs.write_ref(&ref_name, target_commit)?;
         refs.write_head_symbolic(&ref_name)?;
         println!("Switched to a new branch '{branch}'");
+    } else if target_spec == "HEAD" {
+        // Checking out HEAD preserves symbolic branch HEAD when attached, or stays detached.
+        let _ = current_head_sym;
     } else if is_existing_branch {
         refs.write_head_symbolic(&branch_ref)?;
         println!("Switched to branch '{target_spec}'");
@@ -1075,18 +1154,23 @@ pub fn cmd_diff(cwd: &Path, staged: bool, revs: &[String]) -> Result<()> {
     let mut out: Vec<u8> = Vec::new();
 
     if staged {
-        if !revs.is_empty() {
-            return Err(MiniGitError::InvalidArgument(
-                "diff --staged does not accept revision arguments".into(),
-            ));
-        }
-        let (_, head_oid) = refs.resolve_head()?;
-        let old_map = match head_oid {
-            Some(oid) => {
-                let tree = crate::revparse::peel_to_tree(&store, oid)?;
-                flatten_tree(&store, tree)?
+        let old_map = if revs.is_empty() {
+            let (_, head_oid) = refs.resolve_head()?;
+            match head_oid {
+                Some(oid) => {
+                    let tree = crate::revparse::peel_to_tree(&store, oid)?;
+                    flatten_tree(&store, tree)?
+                }
+                None => BTreeMap::new(),
             }
-            None => BTreeMap::new(),
+        } else if revs.len() == 1 {
+            let oid = crate::revparse::revparse(&repo, &store, &revs[0])?;
+            let tree = crate::revparse::peel_to_tree(&store, oid)?;
+            flatten_tree(&store, tree)?
+        } else {
+            return Err(MiniGitError::InvalidArgument(
+                "diff --staged accepts at most one revision argument".into(),
+            ));
         };
         let index = Index::load(&repo.index_path())?;
         let mut new_map = BTreeMap::new();
@@ -1132,28 +1216,39 @@ pub fn cmd_diff(cwd: &Path, staged: bool, revs: &[String]) -> Result<()> {
                 (Some((m, o)), Some(b)) => Some((m, o, b)),
                 _ => None,
             };
-            let full = repo.worktree().join(&path);
-            let diff_chunk = match fs::symlink_metadata(&full) {
-                Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
-                    let (wt_bytes, wt_mode, _) = read_worktree_blob(&full)?;
-                    let wt_oid = Oid::hash_object(ObjectKind::Blob, &wt_bytes);
-                    format_file_diff_bytes(
-                        &FileDiffInput {
-                            path: &path,
-                            old: old_tuple,
-                            new: Some((wt_mode, wt_oid, &wt_bytes)),
-                        },
-                        DEFAULT_CONTEXT,
-                    )
-                }
-                _ => format_file_diff_bytes(
+            let diff_chunk = if !idx_map.contains_key(&path) {
+                format_file_diff_bytes(
                     &FileDiffInput {
                         path: &path,
                         old: old_tuple,
                         new: None,
                     },
                     DEFAULT_CONTEXT,
-                ),
+                )
+            } else {
+                let full = repo.worktree().join(&path);
+                match fs::symlink_metadata(&full) {
+                    Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
+                        let (wt_bytes, wt_mode, _) = read_worktree_blob(&full)?;
+                        let wt_oid = Oid::hash_object(ObjectKind::Blob, &wt_bytes);
+                        format_file_diff_bytes(
+                            &FileDiffInput {
+                                path: &path,
+                                old: old_tuple,
+                                new: Some((wt_mode, wt_oid, &wt_bytes)),
+                            },
+                            DEFAULT_CONTEXT,
+                        )
+                    }
+                    _ => format_file_diff_bytes(
+                        &FileDiffInput {
+                            path: &path,
+                            old: old_tuple,
+                            new: None,
+                        },
+                        DEFAULT_CONTEXT,
+                    ),
+                }
             };
             out.extend_from_slice(&diff_chunk);
         }
