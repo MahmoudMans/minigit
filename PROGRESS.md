@@ -9,7 +9,7 @@
 
 ## M2 — Binary Index v2, Ignore, Staging & Status
 
-- [ ] `M2.1` `feat(index): implement binary index v2 codec, 1..=8 NUL padding, extension skip, and lockfile`
+- [x] `M2.1` `feat(index): implement binary index v2 codec, 1..=8 NUL padding, extension skip, and lockfile` — Added zero-panic `Index`/`IndexEntry`/`IndexLock`, extension skipping, racy-git check, `write-tree` upgrade, and `tests/index_interop.rs`.
 - [ ] `M2.2` `feat(ignore): implement root and nested .gitignore matcher`
 - [ ] `M2.3` `feat(porcelain): implement add, rm, commit, and status with git interop tests`
 

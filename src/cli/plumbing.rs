@@ -138,7 +138,15 @@ fn print_tree_entries(
 pub fn write_tree(cwd: &Path) -> Result<()> {
     let repo = Repository::discover(cwd)?;
     let store = ObjectStore::new(repo.objects_dir());
-    let oid = build_tree_from_flat_entries(&store, &[])?;
+    let index = crate::index::Index::load(&repo.index_path())?;
+    if index.has_unmerged() {
+        return Err(MiniGitError::UnmergedEntries);
+    }
+    let mut flat = Vec::with_capacity(index.entries.len());
+    for entry in &index.entries {
+        flat.push((entry.path_str()?.to_string(), entry.tree_mode()?, entry.oid));
+    }
+    let oid = build_tree_from_flat_entries(&store, &flat)?;
     println!("{}", oid.to_hex());
     Ok(())
 }
