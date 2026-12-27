@@ -3,6 +3,7 @@ pub mod diff;
 pub mod error;
 pub mod ignore;
 pub mod index;
+pub mod merge;
 pub mod objects;
 pub mod refs;
 pub mod repo;

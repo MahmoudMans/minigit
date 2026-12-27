@@ -593,32 +593,6 @@ pub fn cmd_log(
     Ok(())
 }
 
-pub fn is_ancestor(store: &ObjectStore, ancestor: Oid, descendant: Oid) -> Result<bool> {
-    use std::collections::{HashSet, VecDeque};
-
-    if ancestor == descendant {
-        return Ok(true);
-    }
-    let mut queue = VecDeque::new();
-    let mut visited = HashSet::new();
-    queue.push_back(descendant);
-    visited.insert(descendant);
-
-    while let Some(cur) = queue.pop_front() {
-        let raw = store.read_object(cur)?;
-        let commit = Commit::parse(&raw.body)?;
-        for parent in commit.parents {
-            if parent == ancestor {
-                return Ok(true);
-            }
-            if visited.insert(parent) {
-                queue.push_back(parent);
-            }
-        }
-    }
-    Ok(false)
-}
-
 pub fn cmd_branch(
     cwd: &Path,
     delete: bool,
@@ -648,7 +622,7 @@ pub fn cmd_branch(
             let head_commit = head_oid.ok_or_else(|| {
                 MiniGitError::BranchError("cannot verify merge status on unborn HEAD".into())
             })?;
-            if !is_ancestor(&store, target_oid, head_commit)? {
+            if !crate::merge::is_ancestor(&store, target_oid, head_commit)? {
                 return Err(MiniGitError::BranchError(format!(
                     "branch '{branch_name}' is not fully merged (use -D to force delete)"
                 )));
