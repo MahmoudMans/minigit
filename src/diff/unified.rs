@@ -1,7 +1,7 @@
 use crate::diff::is_binary;
 use crate::diff::myers::{myers_ses, split_lines_keep_newline, IndexedEdit};
 use crate::objects::{Oid, TreeMode};
-use std::fmt::Write as _;
+use std::io::Write as _;
 
 pub const DEFAULT_CONTEXT: usize = 3;
 
@@ -13,15 +13,18 @@ pub struct FileDiffInput<'a> {
     pub new: Option<(TreeMode, Oid, &'a [u8])>,
 }
 
-/// Format a unified Git diff for a single file (returns empty string if unchanged).
-pub fn format_file_diff(input: &FileDiffInput<'_>, context: usize) -> String {
+/// Format a unified Git diff for a single file as raw bytes, preserving non-UTF-8 content verbatim.
+pub fn format_file_diff_bytes(input: &FileDiffInput<'_>, context: usize) -> Vec<u8> {
     match (input.old, input.new) {
-        (None, None) => String::new(),
-        (Some((om, oo, ob)), Some((nm, no, nb))) if om == nm && oo == no && ob == nb => {
-            String::new()
-        }
+        (None, None) => Vec::new(),
+        (Some((om, oo, ob)), Some((nm, no, nb))) if om == nm && oo == no && ob == nb => Vec::new(),
         (old, new) => render_diff(input.path, old, new, context),
     }
+}
+
+/// Format a unified Git diff for a single file as a UTF-8 `String` (lossy for non-UTF-8 bytes).
+pub fn format_file_diff(input: &FileDiffInput<'_>, context: usize) -> String {
+    String::from_utf8_lossy(&format_file_diff_bytes(input, context)).into_owned()
 }
 
 fn render_diff(
@@ -29,8 +32,8 @@ fn render_diff(
     old: Option<(TreeMode, Oid, &[u8])>,
     new: Option<(TreeMode, Oid, &[u8])>,
     context: usize,
-) -> String {
-    let mut out = String::new();
+) -> Vec<u8> {
+    let mut out = Vec::new();
     let _ = writeln!(out, "diff --git a/{path} b/{path}");
 
     let (old_oid, old_bytes, old_label) = match old {
@@ -57,6 +60,11 @@ fn render_diff(
         }
         None => (Oid::ZERO, &[][..], "/dev/null".to_string()),
     };
+
+    // Match real `git diff`: omit `index` header on mode-only changes where both sides exist and bytes match.
+    if old.is_some() && new.is_some() && old_bytes == new_bytes {
+        return out;
+    }
 
     match (old, new) {
         (Some((om, _, _)), Some((nm, _, _))) if om == nm => {
@@ -107,17 +115,17 @@ fn render_diff(
             match *edit {
                 IndexedEdit::Equal(i, _) => {
                     if let Some(line) = old_lines.get(i).copied() {
-                        push_diff_line(&mut out, ' ', line);
+                        push_diff_line(&mut out, b' ', line);
                     }
                 }
                 IndexedEdit::Delete(i) => {
                     if let Some(line) = old_lines.get(i).copied() {
-                        push_diff_line(&mut out, '-', line);
+                        push_diff_line(&mut out, b'-', line);
                     }
                 }
                 IndexedEdit::Insert(j) => {
                     if let Some(line) = new_lines.get(j).copied() {
-                        push_diff_line(&mut out, '+', line);
+                        push_diff_line(&mut out, b'+', line);
                     }
                 }
             }
@@ -234,12 +242,11 @@ fn format_range(start: usize, count: usize) -> String {
     }
 }
 
-fn push_diff_line(out: &mut String, sigil: char, line: &[u8]) {
+fn push_diff_line(out: &mut Vec<u8>, sigil: u8, line: &[u8]) {
     out.push(sigil);
-    let text = String::from_utf8_lossy(line);
-    out.push_str(&text);
+    out.extend_from_slice(line);
     if !line.ends_with(b"\n") {
-        out.push('\n');
-        out.push_str("\\ No newline at end of file\n");
+        out.push(b'\n');
+        out.extend_from_slice(b"\\ No newline at end of file\n");
     }
 }

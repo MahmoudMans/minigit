@@ -1,6 +1,6 @@
 use crate::error::{MiniGitError, Result};
 use crate::ignore::{walk_worktree_files, GitIgnore};
-use crate::index::{Index, IndexEntry};
+use crate::index::{Index, IndexEntry, IndexLock};
 use crate::objects::{
     build_tree_from_flat_entries, flatten_tree, Commit, ObjectKind, ObjectStore, Oid, TreeMode,
 };
@@ -68,6 +68,7 @@ pub fn cmd_add(cwd: &Path, paths: &[PathBuf]) -> Result<()> {
     }
     let repo = Repository::discover(cwd)?;
     let store = ObjectStore::new(repo.objects_dir());
+    let lock = IndexLock::acquire(&repo.index_path())?;
     let mut index = Index::load(&repo.index_path())?;
     let ignore = GitIgnore::load_from_worktree(repo.worktree())?;
     let mut changed = false;
@@ -81,23 +82,28 @@ pub fn cmd_add(cwd: &Path, paths: &[PathBuf]) -> Result<()> {
         let rel = repo.rel_path(&abs)?;
 
         if rel.is_empty() {
-            // Add entire worktree (excluding ignored and .git).
             let files = walk_worktree_files(repo.worktree(), &ignore)?;
-            for f in files {
-                stage_file(&repo, &store, &mut index, &f)?;
-                changed = true;
-            }
-            // Remove any tracked paths that no longer exist on disk.
+            let mut to_stage: BTreeSet<String> = files.into_iter().collect();
             let existing: BTreeSet<String> = index
                 .entries
                 .iter()
                 .filter_map(|e| e.path_str().ok().map(str::to_string))
                 .collect();
-            for p in existing {
-                if fs::symlink_metadata(repo.worktree().join(&p)).is_err() {
-                    index.remove_path(&p);
-                    changed = true;
+            // Refresh already-tracked entries even if ignored; remove deleted or dir-replaced ones.
+            for p in &existing {
+                match fs::symlink_metadata(repo.worktree().join(p)) {
+                    Ok(m) if m.file_type().is_file() || m.file_type().is_symlink() => {
+                        to_stage.insert(p.clone());
+                    }
+                    _ => {
+                        index.remove_path(p);
+                        changed = true;
+                    }
                 }
+            }
+            for f in to_stage {
+                stage_file(&repo, &store, &mut index, &f)?;
+                changed = true;
             }
             continue;
         }
@@ -107,12 +113,10 @@ pub fn cmd_add(cwd: &Path, paths: &[PathBuf]) -> Result<()> {
             Ok(meta) if meta.file_type().is_dir() => {
                 let prefix = format!("{rel}/");
                 let files = walk_worktree_files(repo.worktree(), &ignore)?;
-                for f in files {
-                    if f.starts_with(&prefix) {
-                        stage_file(&repo, &store, &mut index, &f)?;
-                        changed = true;
-                    }
-                }
+                let mut to_stage: BTreeSet<String> = files
+                    .into_iter()
+                    .filter(|f| f.starts_with(&prefix))
+                    .collect();
                 let tracked_under: Vec<String> = index
                     .entries
                     .iter()
@@ -120,17 +124,37 @@ pub fn cmd_add(cwd: &Path, paths: &[PathBuf]) -> Result<()> {
                     .filter(|p| p.starts_with(&prefix))
                     .collect();
                 for p in tracked_under {
-                    if fs::symlink_metadata(repo.worktree().join(&p)).is_err() {
-                        index.remove_path(&p);
-                        changed = true;
+                    match fs::symlink_metadata(repo.worktree().join(&p)) {
+                        Ok(m) if m.file_type().is_file() || m.file_type().is_symlink() => {
+                            to_stage.insert(p);
+                        }
+                        _ => {
+                            index.remove_path(&p);
+                            changed = true;
+                        }
                     }
                 }
+                // If `rel` itself was previously a tracked file replaced by a directory, remove it.
+                if index.remove_path(&rel) {
+                    changed = true;
+                }
+                for f in to_stage {
+                    stage_file(&repo, &store, &mut index, &f)?;
+                    changed = true;
+                }
             }
-            Ok(_) => {
+            Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
+                let is_tracked = !index.entries_for_path(&rel).is_empty();
+                if !is_tracked && ignore.is_ignored(&rel, false) {
+                    return Err(MiniGitError::InvalidPath {
+                        path: raw.clone(),
+                        reason: "path is ignored by .gitignore".into(),
+                    });
+                }
                 stage_file(&repo, &store, &mut index, &rel)?;
                 changed = true;
             }
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 // Allow `minigit add deleted_file` to stage deletions.
                 if index.remove_path(&rel) {
                     changed = true;
@@ -145,7 +169,7 @@ pub fn cmd_add(cwd: &Path, paths: &[PathBuf]) -> Result<()> {
     }
 
     if changed {
-        index.write_atomic(&repo.index_path())?;
+        lock.commit(&index)?;
     }
     Ok(())
 }
@@ -166,8 +190,12 @@ pub fn cmd_rm(cwd: &Path, cached: bool, paths: &[PathBuf]) -> Result<()> {
         ));
     }
     let repo = Repository::discover(cwd)?;
+    let store = ObjectStore::new(repo.objects_dir());
+    let refs = RefStore::new(repo.git_dir().to_path_buf());
+    let lock = IndexLock::acquire(&repo.index_path())?;
     let mut index = Index::load(&repo.index_path())?;
-    let mut removed_paths = Vec::new();
+    let mut removed_paths: Vec<String> = Vec::new();
+    let mut seen_removed: BTreeSet<String> = BTreeSet::new();
 
     for raw in paths {
         let abs = if raw.is_absolute() {
@@ -182,7 +210,7 @@ pub fn cmd_rm(cwd: &Path, cached: bool, paths: &[PathBuf]) -> Result<()> {
             .entries
             .iter()
             .filter_map(|e| e.path_str().ok().map(str::to_string))
-            .filter(|p| p == &rel || p.starts_with(&prefix))
+            .filter(|p| rel.is_empty() || p == &rel || p.starts_with(&prefix))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -194,9 +222,75 @@ pub fn cmd_rm(cwd: &Path, cached: bool, paths: &[PathBuf]) -> Result<()> {
             });
         }
         for p in matches {
-            index.remove_path(&p);
-            removed_paths.push(p);
+            if seen_removed.insert(p.clone()) {
+                removed_paths.push(p);
+            }
         }
+    }
+
+    if !cached {
+        let head_map = match refs.resolve_head()?.1 {
+            Some(oid) => {
+                let tree = crate::revparse::peel_to_tree(&store, oid)?;
+                flatten_tree(&store, tree)?
+            }
+            None => BTreeMap::new(),
+        };
+        // Pre-flight check ALL matched paths before deleting any file from disk.
+        for p in &removed_paths {
+            let Some(entry) = index.find_stage0(p) else {
+                return Err(MiniGitError::InvalidPath {
+                    path: PathBuf::from(p),
+                    reason: "cannot remove unmerged entry without --cached".into(),
+                });
+            };
+            let entry_mode = entry.tree_mode()?;
+            if let Some((h_mode, h_oid)) = head_map.get(p) {
+                if *h_mode != entry_mode || *h_oid != entry.oid {
+                    return Err(MiniGitError::InvalidPath {
+                        path: PathBuf::from(p),
+                        reason: "has changes staged in the index (use --cached to keep file)"
+                            .into(),
+                    });
+                }
+            } else {
+                return Err(MiniGitError::InvalidPath {
+                    path: PathBuf::from(p),
+                    reason: "has changes staged in the index (use --cached to keep file)".into(),
+                });
+            }
+
+            let full = repo.worktree().join(p);
+            match fs::symlink_metadata(&full) {
+                Err(_) => {}
+                Ok(meta) if meta.file_type().is_dir() => {
+                    return Err(MiniGitError::InvalidPath {
+                        path: PathBuf::from(p),
+                        reason: "tracked file was replaced by a directory".into(),
+                    });
+                }
+                Ok(meta) => {
+                    let dirty = if entry.matches_stat(&meta) && !entry.is_racy(index.file_mtime_sec)
+                    {
+                        false
+                    } else {
+                        let (data, wt_mode, _) = read_worktree_blob(&full)?;
+                        let wt_oid = Oid::hash_object(ObjectKind::Blob, &data);
+                        wt_mode != entry_mode || wt_oid != entry.oid
+                    };
+                    if dirty {
+                        return Err(MiniGitError::InvalidPath {
+                            path: PathBuf::from(p),
+                            reason: "has local modifications (use --cached to keep file)".into(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for p in &removed_paths {
+        index.remove_path(p);
     }
 
     if !cached {
@@ -211,7 +305,7 @@ pub fn cmd_rm(cwd: &Path, cached: bool, paths: &[PathBuf]) -> Result<()> {
         }
     }
 
-    index.write_atomic(&repo.index_path())?;
+    lock.commit(&index)?;
     Ok(())
 }
 
@@ -245,14 +339,22 @@ pub fn cmd_commit(cwd: &Path, message: Option<&str>) -> Result<()> {
     let refs = RefStore::new(repo.git_dir().to_path_buf());
     let (head_sym, parent_oid) = refs.resolve_head()?;
     if merge_head.is_none() {
-        if let Some(parent) = parent_oid {
-            let parent_raw = store.read_object(parent)?;
-            let parent_commit = Commit::parse(&parent_raw.body)?;
-            if parent_commit.tree == tree_oid {
+        match parent_oid {
+            Some(parent) => {
+                let parent_raw = store.read_object(parent)?;
+                let parent_commit = Commit::parse(&parent_raw.body)?;
+                if parent_commit.tree == tree_oid {
+                    return Err(MiniGitError::InvalidCommit(
+                        "nothing to commit, working tree clean".into(),
+                    ));
+                }
+            }
+            None if index.entries.is_empty() => {
                 return Err(MiniGitError::InvalidCommit(
                     "nothing to commit, working tree clean".into(),
                 ));
             }
+            None => {}
         }
     }
 
@@ -735,13 +837,15 @@ pub fn cmd_tag(
 }
 
 /// Safely replace the working tree and index from `current_tree` to `target_tree`.
-/// Runs strict pre-flight dirty-tree and untracked-overwrite checks before modifying disk.
+/// Holds `.git/index.lock` across the entire operation and runs strict pre-flight
+/// dirty-tree and untracked-overwrite checks before modifying disk.
 pub fn checkout_tree_safely(
     repo: &Repository,
     store: &ObjectStore,
     current_tree: Option<Oid>,
     target_tree: Oid,
 ) -> Result<()> {
+    let lock = IndexLock::acquire(&repo.index_path())?;
     let index = Index::load(&repo.index_path())?;
     if index.has_unmerged() {
         return Err(MiniGitError::CheckoutAborted(
@@ -773,10 +877,27 @@ pub fn checkout_tree_safely(
             continue;
         }
         let full = repo.worktree().join(path);
-        if fs::symlink_metadata(&full).is_ok() {
-            return Err(MiniGitError::CheckoutAborted(format!(
-                "untracked working tree file '{path}' would be overwritten by checkout"
-            )));
+        if let Ok(meta) = fs::symlink_metadata(&full) {
+            if meta.file_type().is_dir() {
+                // Allow clean dir -> file transition iff every non-dir descendant is tracked
+                // in `current_map` and absent from `target_map` (so Step 1 removes & prunes it).
+                for entry in walkdir::WalkDir::new(&full).follow_links(false) {
+                    let entry = entry.map_err(|e| MiniGitError::Io(e.into()))?;
+                    if entry.file_type().is_dir() {
+                        continue;
+                    }
+                    let rel = repo.rel_path(entry.path())?;
+                    if !current_map.contains_key(&rel) || target_map.contains_key(&rel) {
+                        return Err(MiniGitError::CheckoutAborted(format!(
+                            "untracked working tree file '{rel}' would be overwritten by checkout"
+                        )));
+                    }
+                }
+            } else {
+                return Err(MiniGitError::CheckoutAborted(format!(
+                    "untracked working tree file '{path}' would be overwritten by checkout"
+                )));
+            }
         }
         // Check no ancestor of `path` is an untracked regular file or symlink.
         let mut ancestor = repo.worktree().to_path_buf();
@@ -822,7 +943,7 @@ pub fn checkout_tree_safely(
         new_index.upsert(IndexEntry::from_metadata(path, *oid, &meta, 0));
     }
 
-    new_index.write_atomic(&repo.index_path())?;
+    lock.commit(&new_index)?;
     Ok(())
 }
 
@@ -843,10 +964,11 @@ pub fn write_worktree_entry(
     }
     if let Ok(existing) = fs::symlink_metadata(&full) {
         if existing.file_type().is_dir() {
-            fs::remove_dir_all(&full)?;
-        } else {
-            fs::remove_file(&full)?;
+            return Err(MiniGitError::CheckoutAborted(format!(
+                "directory '{rel_path}' blocks writing file"
+            )));
         }
+        fs::remove_file(&full)?;
     }
     match mode {
         TreeMode::Symlink => {
@@ -879,16 +1001,6 @@ pub fn cmd_checkout(cwd: &Path, new_branch: Option<&str>, target: Option<&str>) 
     let store = ObjectStore::new(repo.objects_dir());
     let refs = RefStore::new(repo.git_dir().to_path_buf());
 
-    let target_spec = match (new_branch, target) {
-        (_, Some(t)) => t,
-        (Some(_), None) => "HEAD",
-        (None, None) => {
-            return Err(MiniGitError::InvalidArgument(
-                "checkout requires a target branch, tag, or commit".into(),
-            ));
-        }
-    };
-
     if let Some(branch) = new_branch {
         crate::repo::validate_branch_name(branch)?;
         let ref_name = format!("refs/heads/{branch}");
@@ -900,14 +1012,38 @@ pub fn cmd_checkout(cwd: &Path, new_branch: Option<&str>, target: Option<&str>) 
     }
 
     let (_, current_head_oid) = refs.resolve_head()?;
+
+    // Support `minigit checkout -b <new>` on an unborn repository.
+    if let (Some(branch), None, None) = (new_branch, target, current_head_oid) {
+        let ref_name = format!("refs/heads/{branch}");
+        refs.write_head_symbolic(&ref_name)?;
+        println!("Switched to a new branch '{branch}'");
+        return Ok(());
+    }
+
+    let target_spec = match (new_branch, target) {
+        (_, Some(t)) => t,
+        (Some(_), None) => "HEAD",
+        (None, None) => {
+            return Err(MiniGitError::InvalidArgument(
+                "checkout requires a target branch, tag, or commit".into(),
+            ));
+        }
+    };
+
     let current_tree = match current_head_oid {
         Some(oid) => Some(crate::revparse::peel_to_tree(&store, oid)?),
         None => None,
     };
 
+    // Prefer exact local branch ref over tags when checking out a branch name (avoids tag/branch collision).
     let branch_ref = format!("refs/heads/{target_spec}");
-    let is_existing_branch = refs.read_ref(&branch_ref)?.is_some();
-    let target_oid = crate::revparse::revparse(&repo, &store, target_spec)?;
+    let branch_oid = refs.read_ref(&branch_ref).ok().flatten();
+    let is_existing_branch = branch_oid.is_some();
+    let target_oid = match (new_branch, branch_oid) {
+        (None, Some(oid)) => oid,
+        _ => crate::revparse::revparse(&repo, &store, target_spec)?,
+    };
     let target_commit = crate::revparse::peel_to_commit(&store, target_oid)?;
     let target_tree = crate::revparse::peel_to_tree(&store, target_commit)?;
 
@@ -929,13 +1065,14 @@ pub fn cmd_checkout(cwd: &Path, new_branch: Option<&str>, target: Option<&str>) 
 }
 
 pub fn cmd_diff(cwd: &Path, staged: bool, revs: &[String]) -> Result<()> {
-    use crate::diff::{format_file_diff, FileDiffInput, DEFAULT_CONTEXT};
+    use crate::diff::{format_file_diff_bytes, FileDiffInput, DEFAULT_CONTEXT};
+    use std::io::Write;
 
     let repo = Repository::discover(cwd)?;
     let store = ObjectStore::new(repo.objects_dir());
     let refs = RefStore::new(repo.git_dir().to_path_buf());
 
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
 
     if staged {
         if !revs.is_empty() {
@@ -968,47 +1105,57 @@ pub fn cmd_diff(cwd: &Path, staged: bool, revs: &[String]) -> Result<()> {
         let map_b = flatten_tree(&store, tree_b)?;
         diff_tree_maps(&store, &map_a, &map_b, &mut out)?;
     } else if revs.is_empty() || revs.len() == 1 {
+        let index = Index::load(&repo.index_path())?;
+        let mut idx_map = BTreeMap::new();
+        for e in &index.entries {
+            if e.stage() == 0 {
+                idx_map.insert(e.path_str()?.to_string(), (e.tree_mode()?, e.oid));
+            }
+        }
         let old_map = if let Some(rev) = revs.first() {
             let oid = crate::revparse::revparse(&repo, &store, rev)?;
             let tree = crate::revparse::peel_to_tree(&store, oid)?;
             flatten_tree(&store, tree)?
         } else {
-            let index = Index::load(&repo.index_path())?;
-            let mut m = BTreeMap::new();
-            for e in &index.entries {
-                if e.stage() == 0 {
-                    m.insert(e.path_str()?.to_string(), (e.tree_mode()?, e.oid));
-                }
-            }
-            m
+            idx_map.clone()
         };
 
-        for (path, (old_mode, old_oid)) in &old_map {
-            let old_body = store.read_object(*old_oid)?.body;
-            let full = repo.worktree().join(path);
+        let all_paths: BTreeSet<String> = old_map.keys().chain(idx_map.keys()).cloned().collect();
+
+        for path in all_paths {
+            let old_entry = old_map.get(&path).copied();
+            let old_body = match old_entry {
+                Some((_, oid)) => Some(store.read_object(oid)?.body),
+                None => None,
+            };
+            let old_tuple = match (old_entry, old_body.as_deref()) {
+                (Some((m, o)), Some(b)) => Some((m, o, b)),
+                _ => None,
+            };
+            let full = repo.worktree().join(&path);
             let diff_chunk = match fs::symlink_metadata(&full) {
-                Err(_) => format_file_diff(
-                    &FileDiffInput {
-                        path,
-                        old: Some((*old_mode, *old_oid, &old_body)),
-                        new: None,
-                    },
-                    DEFAULT_CONTEXT,
-                ),
-                Ok(_) => {
+                Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
                     let (wt_bytes, wt_mode, _) = read_worktree_blob(&full)?;
                     let wt_oid = Oid::hash_object(ObjectKind::Blob, &wt_bytes);
-                    format_file_diff(
+                    format_file_diff_bytes(
                         &FileDiffInput {
-                            path,
-                            old: Some((*old_mode, *old_oid, &old_body)),
+                            path: &path,
+                            old: old_tuple,
                             new: Some((wt_mode, wt_oid, &wt_bytes)),
                         },
                         DEFAULT_CONTEXT,
                     )
                 }
+                _ => format_file_diff_bytes(
+                    &FileDiffInput {
+                        path: &path,
+                        old: old_tuple,
+                        new: None,
+                    },
+                    DEFAULT_CONTEXT,
+                ),
             };
-            out.push_str(&diff_chunk);
+            out.extend_from_slice(&diff_chunk);
         }
     } else {
         return Err(MiniGitError::InvalidArgument(
@@ -1016,7 +1163,9 @@ pub fn cmd_diff(cwd: &Path, staged: bool, revs: &[String]) -> Result<()> {
         ));
     }
 
-    print!("{out}");
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    handle.write_all(&out)?;
     Ok(())
 }
 
@@ -1099,11 +1248,13 @@ pub fn cmd_gc(cwd: &Path, aggressive_delta: bool, prune_refs: bool) -> Result<()
 
     let written = PackWriter::write_pack(&pack_dir, &collected, aggressive_delta)?;
 
-    // Remove superseded old pack/idx files.
-    for old in existing_pack_files {
-        if old != written.pack_path && old != written.idx_path {
-            let _ = fs::remove_file(old);
-        }
+    // Remove superseded old idx files first, then old pack files.
+    let (old_idxs, old_packs): (Vec<PathBuf>, Vec<PathBuf>) = existing_pack_files
+        .into_iter()
+        .filter(|p| *p != written.pack_path && *p != written.idx_path)
+        .partition(|p| p.extension().and_then(|s| s.to_str()) == Some("idx"));
+    for old in old_idxs.into_iter().chain(old_packs) {
+        let _ = fs::remove_file(old);
     }
 
     store.invalidate_packs();
@@ -1151,9 +1302,9 @@ fn diff_tree_maps(
     store: &ObjectStore,
     old_map: &BTreeMap<String, (TreeMode, Oid)>,
     new_map: &BTreeMap<String, (TreeMode, Oid)>,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) -> Result<()> {
-    use crate::diff::{format_file_diff, FileDiffInput, DEFAULT_CONTEXT};
+    use crate::diff::{format_file_diff_bytes, FileDiffInput, DEFAULT_CONTEXT};
 
     let all_paths: BTreeSet<&String> = old_map.keys().chain(new_map.keys()).collect();
     for path in all_paths {
@@ -1178,7 +1329,7 @@ fn diff_tree_maps(
             (Some((m, o)), Some(b)) => Some((m, o, b)),
             _ => None,
         };
-        out.push_str(&format_file_diff(
+        out.extend_from_slice(&format_file_diff_bytes(
             &FileDiffInput {
                 path,
                 old: old_tuple,

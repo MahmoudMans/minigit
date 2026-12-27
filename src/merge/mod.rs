@@ -8,7 +8,7 @@ use crate::cli::porcelain::{
     checkout_tree_safely, compute_status, prune_empty_dirs, write_worktree_entry,
 };
 use crate::error::{MiniGitError, Result};
-use crate::index::{Index, IndexEntry};
+use crate::index::{Index, IndexEntry, IndexLock};
 use crate::objects::{
     build_tree_from_flat_entries, flatten_tree, Commit, ObjectKind, ObjectStore, Oid, TreeMode,
 };
@@ -18,6 +18,22 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+
+enum MergeDiskAction {
+    Delete(String),
+    WriteObject {
+        path: String,
+        mode: TreeMode,
+        oid: Oid,
+        creating: bool,
+    },
+    WriteRaw {
+        path: String,
+        mode: TreeMode,
+        content: Vec<u8>,
+        creating: bool,
+    },
+}
 
 /// Execute `minigit merge <target_spec>`.
 pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
@@ -75,6 +91,11 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
         return Ok(());
     }
 
+    // Resolve identity before mutating disk so clean merges cannot abort mid-way without MERGE_HEAD.
+    let author = repo.resolve_author()?;
+    let committer = repo.resolve_committer()?;
+    let lock = IndexLock::acquire(&repo.index_path())?;
+
     let base_tree = crate::revparse::peel_to_tree(&store, base_commit)?;
     let base_map = flatten_tree(&store, base_tree)?;
     let ours_map = flatten_tree(&store, ours_tree)?;
@@ -87,8 +108,10 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
         .cloned()
         .collect();
 
-    let mut new_index = Index::new();
-    let mut conflicts = Vec::new();
+    let mut actions: Vec<MergeDiskAction> = Vec::new();
+    let mut index_plan: Vec<(String, TreeMode, Oid, u8)> = Vec::new();
+    let mut conflicts: Vec<String> = Vec::new();
+    let mut deleted_paths: BTreeSet<String> = BTreeSet::new();
 
     for path in all_paths {
         let b = base_map.get(&path).copied();
@@ -97,25 +120,31 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
 
         if o == t {
             if let Some((mode, oid)) = o {
-                add_stage0_from_disk(&repo, &mut new_index, &path, mode, oid)?;
+                index_plan.push((path, mode, oid, 0));
             }
             continue;
         }
         if o == b {
             match t {
                 Some((mode, oid)) => {
-                    write_worktree_entry(repo.worktree(), &path, mode, oid, &store)?;
-                    add_stage0_from_disk(&repo, &mut new_index, &path, mode, oid)?;
+                    actions.push(MergeDiskAction::WriteObject {
+                        path: path.clone(),
+                        mode,
+                        oid,
+                        creating: true,
+                    });
+                    index_plan.push((path, mode, oid, 0));
                 }
                 None => {
-                    remove_worktree_file(repo.worktree(), &path)?;
+                    deleted_paths.insert(path.clone());
+                    actions.push(MergeDiskAction::Delete(path));
                 }
             }
             continue;
         }
         if t == b {
             if let Some((mode, oid)) = o {
-                add_stage0_from_disk(&repo, &mut new_index, &path, mode, oid)?;
+                index_plan.push((path, mode, oid, 0));
             }
             continue;
         }
@@ -123,6 +152,18 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
         // Both sides diverged relative to base.
         match (b, o, t) {
             (Some((b_mode, b_oid)), Some((o_mode, o_oid)), Some((t_mode, t_oid))) => {
+                let any_symlink = b_mode == TreeMode::Symlink
+                    || o_mode == TreeMode::Symlink
+                    || t_mode == TreeMode::Symlink;
+                if any_symlink {
+                    // Never line-merge symlink targets or mix symlink vs regular file; preserve ours on disk.
+                    index_plan.push((path.clone(), b_mode, b_oid, 1));
+                    index_plan.push((path.clone(), o_mode, o_oid, 2));
+                    index_plan.push((path.clone(), t_mode, t_oid, 3));
+                    conflicts.push(path);
+                    continue;
+                }
+
                 let b_bytes = store.read_object(b_oid)?.body;
                 let o_bytes = store.read_object(o_oid)?.body;
                 let t_bytes = store.read_object(t_oid)?.body;
@@ -132,61 +173,180 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
 
                 if !outcome.has_conflicts && !mode_conflict {
                     let merged_oid = store.write_object(ObjectKind::Blob, &outcome.content)?;
-                    write_worktree_entry(
-                        repo.worktree(),
-                        &path,
-                        resolved_mode,
-                        merged_oid,
-                        &store,
-                    )?;
-                    add_stage0_from_disk(&repo, &mut new_index, &path, resolved_mode, merged_oid)?;
+                    actions.push(MergeDiskAction::WriteObject {
+                        path: path.clone(),
+                        mode: resolved_mode,
+                        oid: merged_oid,
+                        creating: false,
+                    });
+                    index_plan.push((path, resolved_mode, merged_oid, 0));
                 } else {
-                    write_raw_worktree_bytes(repo.worktree(), &path, &outcome.content, o_mode)?;
-                    new_index.upsert(IndexEntry::from_tree_entry(&path, b_mode, b_oid, 1));
-                    new_index.upsert(IndexEntry::from_tree_entry(&path, o_mode, o_oid, 2));
-                    new_index.upsert(IndexEntry::from_tree_entry(&path, t_mode, t_oid, 3));
+                    actions.push(MergeDiskAction::WriteRaw {
+                        path: path.clone(),
+                        mode: o_mode,
+                        content: outcome.content,
+                        creating: false,
+                    });
+                    index_plan.push((path.clone(), b_mode, b_oid, 1));
+                    index_plan.push((path.clone(), o_mode, o_oid, 2));
+                    index_plan.push((path.clone(), t_mode, t_oid, 3));
                     conflicts.push(path);
                 }
             }
             // Add/add conflict
             (None, Some((o_mode, o_oid)), Some((t_mode, t_oid))) => {
-                let o_bytes = store.read_object(o_oid)?.body;
-                let t_bytes = store.read_object(t_oid)?.body;
-                let outcome = merge_bytes(&[], &o_bytes, &t_bytes, target_spec);
-                write_raw_worktree_bytes(repo.worktree(), &path, &outcome.content, o_mode)?;
-                new_index.upsert(IndexEntry::from_tree_entry(&path, o_mode, o_oid, 2));
-                new_index.upsert(IndexEntry::from_tree_entry(&path, t_mode, t_oid, 3));
+                if o_mode != TreeMode::Symlink && t_mode != TreeMode::Symlink {
+                    let o_bytes = store.read_object(o_oid)?.body;
+                    let t_bytes = store.read_object(t_oid)?.body;
+                    let outcome = merge_bytes(&[], &o_bytes, &t_bytes, target_spec);
+                    actions.push(MergeDiskAction::WriteRaw {
+                        path: path.clone(),
+                        mode: o_mode,
+                        content: outcome.content,
+                        creating: false,
+                    });
+                }
+                // If either side is a symlink, leave `ours` untouched on disk.
+                index_plan.push((path.clone(), o_mode, o_oid, 2));
+                index_plan.push((path.clone(), t_mode, t_oid, 3));
                 conflicts.push(path);
             }
             // Modify/delete conflict (ours kept, theirs deleted)
             (Some((b_mode, b_oid)), Some((o_mode, o_oid)), None) => {
-                new_index.upsert(IndexEntry::from_tree_entry(&path, b_mode, b_oid, 1));
-                new_index.upsert(IndexEntry::from_tree_entry(&path, o_mode, o_oid, 2));
+                index_plan.push((path.clone(), b_mode, b_oid, 1));
+                index_plan.push((path.clone(), o_mode, o_oid, 2));
                 conflicts.push(path);
             }
             // Modify/delete conflict (ours deleted, theirs modified)
             (Some((b_mode, b_oid)), None, Some((t_mode, t_oid))) => {
-                write_worktree_entry(repo.worktree(), &path, t_mode, t_oid, &store)?;
-                new_index.upsert(IndexEntry::from_tree_entry(&path, b_mode, b_oid, 1));
-                new_index.upsert(IndexEntry::from_tree_entry(&path, t_mode, t_oid, 3));
+                actions.push(MergeDiskAction::WriteObject {
+                    path: path.clone(),
+                    mode: t_mode,
+                    oid: t_oid,
+                    creating: true,
+                });
+                index_plan.push((path.clone(), b_mode, b_oid, 1));
+                index_plan.push((path.clone(), t_mode, t_oid, 3));
                 conflicts.push(path);
             }
             _ => {}
         }
     }
 
-    new_index.write_atomic(&repo.index_path())?;
+    // Pre-flight check 1: reject cross-branch file/directory collisions among resulting paths.
+    let resulting_paths: BTreeSet<&str> =
+        index_plan.iter().map(|(p, _, _, _)| p.as_str()).collect();
+    for p in &resulting_paths {
+        let mut prefix = String::new();
+        let parts: Vec<&str> = p.split('/').collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if resulting_paths.contains(prefix.as_str()) {
+                return Err(MiniGitError::MergeError(format!(
+                    "directory/file conflict between '{prefix}' and '{p}'"
+                )));
+            }
+        }
+    }
+
+    // Pre-flight check 2: prevent overwriting untracked/ignored files or directories on newly created paths.
+    for action in &actions {
+        let (path, creating) = match action {
+            MergeDiskAction::WriteObject { path, creating, .. }
+            | MergeDiskAction::WriteRaw { path, creating, .. } => (path, *creating),
+            MergeDiskAction::Delete(_) => continue,
+        };
+        if !creating {
+            continue;
+        }
+        let full = repo.worktree().join(path);
+        if let Ok(meta) = fs::symlink_metadata(&full) {
+            if meta.file_type().is_dir() {
+                for entry in walkdir::WalkDir::new(&full).follow_links(false) {
+                    let entry = entry.map_err(|e| MiniGitError::Io(e.into()))?;
+                    if entry.file_type().is_dir() {
+                        continue;
+                    }
+                    let rel = repo.rel_path(entry.path())?;
+                    if !deleted_paths.contains(&rel) {
+                        return Err(MiniGitError::MergeError(format!(
+                            "untracked working tree file '{rel}' would be overwritten by merge"
+                        )));
+                    }
+                }
+            } else {
+                return Err(MiniGitError::MergeError(format!(
+                    "untracked working tree file '{path}' would be overwritten by merge"
+                )));
+            }
+        }
+        let mut ancestor = repo.worktree().to_path_buf();
+        let parts: Vec<&str> = path.split('/').collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            ancestor.push(part);
+            if let Ok(meta) = fs::symlink_metadata(&ancestor) {
+                if !meta.file_type().is_dir() {
+                    let anc_rel = repo.rel_path(&ancestor).unwrap_or_default();
+                    if !deleted_paths.contains(&anc_rel) {
+                        return Err(MiniGitError::MergeError(format!(
+                            "file '{anc_rel}' blocks directory for '{path}'"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // Execute deletions first (and prune empty dirs), then writes.
+    for action in &actions {
+        if let MergeDiskAction::Delete(path) = action {
+            remove_worktree_file(repo.worktree(), path)?;
+        }
+    }
+    for action in &actions {
+        match action {
+            MergeDiskAction::Delete(_) => {}
+            MergeDiskAction::WriteObject {
+                path, mode, oid, ..
+            } => {
+                write_worktree_entry(repo.worktree(), path, *mode, *oid, &store)?;
+            }
+            MergeDiskAction::WriteRaw {
+                path,
+                mode,
+                content,
+                ..
+            } => {
+                write_raw_worktree_bytes(repo.worktree(), path, content, *mode)?;
+            }
+        }
+    }
+
+    let mut new_index = Index::new();
+    for (path, mode, oid, stage) in index_plan {
+        if stage == 0 {
+            add_stage0_from_disk(&repo, &mut new_index, &path, mode, oid)?;
+        } else {
+            new_index.upsert(IndexEntry::from_tree_entry(&path, mode, oid, stage));
+        }
+    }
+
+    lock.commit(&new_index)?;
 
     if !conflicts.is_empty() {
-        write_file_atomic(
-            &merge_head_path,
-            format!("{}\n", theirs_commit.to_hex()).as_bytes(),
-        )?;
+        // Write MERGE_MSG before MERGE_HEAD so MERGE_HEAD always implies MERGE_MSG exists.
         let mut msg = format!("Merge branch '{target_spec}'\n\n# Conflicts:\n");
         for p in &conflicts {
             msg.push_str(&format!("#\t{p}\n"));
         }
         write_file_atomic(&repo.git_dir().join("MERGE_MSG"), msg.as_bytes())?;
+        write_file_atomic(
+            &merge_head_path,
+            format!("{}\n", theirs_commit.to_hex()).as_bytes(),
+        )?;
         return Err(MiniGitError::MergeConflict(conflicts));
     }
 
@@ -196,8 +356,6 @@ pub fn cmd_merge(cwd: &Path, target_spec: &str) -> Result<()> {
         flat.push((entry.path_str()?.to_string(), entry.tree_mode()?, entry.oid));
     }
     let tree_oid = build_tree_from_flat_entries(&store, &flat)?;
-    let author = repo.resolve_author()?;
-    let committer = repo.resolve_committer()?;
     let message = format!("Merge branch '{target_spec}'\n");
     let commit = Commit::new(
         tree_oid,
@@ -252,10 +410,11 @@ fn write_raw_worktree_bytes(worktree: &Path, rel: &str, data: &[u8], mode: TreeM
     }
     if let Ok(existing) = fs::symlink_metadata(&full) {
         if existing.file_type().is_dir() {
-            fs::remove_dir_all(&full)?;
-        } else {
-            fs::remove_file(&full)?;
+            return Err(MiniGitError::MergeError(format!(
+                "directory '{rel}' blocks writing conflict file"
+            )));
         }
+        fs::remove_file(&full)?;
     }
     fs::write(&full, data)?;
     if mode == TreeMode::Executable {
