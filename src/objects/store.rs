@@ -1,12 +1,11 @@
 use crate::error::{MiniGitError, Result};
 use crate::objects::{ObjectKind, Oid, RawObject};
 use crate::pack::PackSet;
-use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use flate2::Compression;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tempfile::NamedTempFile;
@@ -122,14 +121,8 @@ impl ObjectStore {
             Err(e) => return Err(MiniGitError::Io(e)),
         };
 
-        let mut decoder = ZlibDecoder::new(&compressed[..]);
-        let mut data = Vec::new();
-        decoder
-            .read_to_end(&mut data)
-            .map_err(|e| MiniGitError::CorruptObject {
-                oid: oid.to_hex(),
-                reason: format!("zlib decompression failed: {e}"),
-            })?;
+        let oid_hex = oid.to_hex();
+        let data = inflate_loose_object(&compressed, &oid_hex)?;
         Ok(Some(RawObject::parse_framed(&data, Some(oid))?))
     }
 
@@ -145,7 +138,7 @@ impl ObjectStore {
             let Some(shard_str) = shard_name.to_str() else {
                 continue;
             };
-            if shard_str.len() != 2 || !shard_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if shard_str.len() != 2 || !is_lower_hex(shard_str) {
                 continue;
             }
             if !entry.path().is_dir() {
@@ -160,7 +153,7 @@ impl ObjectStore {
                 let Some(rest) = file_name.to_str() else {
                     continue;
                 };
-                if rest.len() == 38 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if rest.len() == 38 && is_lower_hex(rest) {
                     let full = format!("{shard_str}{rest}");
                     if let Ok(oid) = Oid::from_hex(&full) {
                         oids.insert(oid);
@@ -213,9 +206,8 @@ impl ObjectStore {
                 let Some(rest) = name.to_str() else {
                     continue;
                 };
-                let rest_lower = rest.to_ascii_lowercase();
-                if rest_lower.len() == 38 && rest_lower.starts_with(rest_prefix) {
-                    if let Ok(oid) = Oid::from_hex(&format!("{shard}{rest_lower}")) {
+                if rest.len() == 38 && is_lower_hex(rest) && rest.starts_with(rest_prefix) {
+                    if let Ok(oid) = Oid::from_hex(&format!("{shard}{rest}")) {
                         matches.insert(oid);
                     }
                 }
@@ -238,6 +230,110 @@ impl ObjectStore {
             }),
         }
     }
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Bounded zlib inflation for loose objects: parses the `"{kind} {len}\0"` header within
+/// the first 64 bytes, prevents zlib-bomb expansion past `declared_len`, and rejects trailing
+/// garbage bytes after the zlib stream ends.
+fn inflate_loose_object(compressed: &[u8], oid_hex: &str) -> Result<Vec<u8>> {
+    const MAX_HEADER_LEN: usize = 64;
+    let err = |reason: String| MiniGitError::CorruptObject {
+        oid: oid_hex.to_string(),
+        reason,
+    };
+
+    let mut decomp = Decompress::new(true);
+    let mut out = Vec::with_capacity(MAX_HEADER_LEN);
+    let mut expected_total: Option<usize> = None;
+    let mut in_pos = 0usize;
+
+    loop {
+        if let Some(total) = expected_total {
+            if out.len() == out.capacity() {
+                let remaining_expected = total.saturating_sub(out.len());
+                if remaining_expected == 0 {
+                    // Header already satisfied declared size; allow 1 probe byte to catch overflow.
+                    out.try_reserve(1)
+                        .map_err(|_| err("buffer allocation failed".into()))?;
+                } else {
+                    let grow = remaining_expected.clamp(64, 1 << 20);
+                    out.try_reserve(grow)
+                        .map_err(|_| err("buffer allocation failed".into()))?;
+                }
+            }
+        } else if out.len() >= MAX_HEADER_LEN {
+            return Err(err("object header exceeds 64 bytes without NUL".into()));
+        }
+
+        let before_in = decomp.total_in();
+        let before_out = decomp.total_out();
+        let remaining = compressed
+            .get(in_pos..)
+            .ok_or_else(|| err("zlib cursor out of bounds".into()))?;
+        let status = decomp
+            .decompress_vec(remaining, &mut out, FlushDecompress::None)
+            .map_err(|e| err(format!("zlib decompression failed: {e}")))?;
+        let delta_in = (decomp.total_in() - before_in) as usize;
+        let delta_out = (decomp.total_out() - before_out) as usize;
+        in_pos = in_pos
+            .checked_add(delta_in)
+            .ok_or_else(|| err("zlib cursor overflow".into()))?;
+
+        if expected_total.is_none() {
+            if let Some(nul_pos) = out.iter().position(|&b| b == 0) {
+                let hdr = out
+                    .get(..nul_pos)
+                    .ok_or_else(|| err("truncated object header".into()))?;
+                let hdr_str =
+                    std::str::from_utf8(hdr).map_err(|_| err("non-UTF-8 object header".into()))?;
+                let (_, len_str) = hdr_str
+                    .split_once(' ')
+                    .ok_or_else(|| err("malformed object header".into()))?;
+                if len_str.is_empty()
+                    || !len_str.bytes().all(|b| b.is_ascii_digit())
+                    || (len_str.len() > 1 && len_str.starts_with('0'))
+                {
+                    return Err(err(format!("non-canonical object length '{len_str}'")));
+                }
+                let declared: usize = len_str
+                    .parse()
+                    .map_err(|_| err(format!("invalid object length '{len_str}'")))?;
+                expected_total = Some(
+                    nul_pos
+                        .checked_add(1)
+                        .and_then(|p| p.checked_add(declared))
+                        .ok_or_else(|| err("declared object size overflow".into()))?,
+                );
+            }
+        }
+
+        if let Some(total) = expected_total {
+            if out.len() > total {
+                return Err(err(format!(
+                    "decompressed size exceeds declared total {total}"
+                )));
+            }
+        }
+
+        match status {
+            Status::StreamEnd => break,
+            Status::Ok | Status::BufError => {
+                if delta_in == 0 && delta_out == 0 {
+                    return Err(err("truncated or stalled zlib stream".into()));
+                }
+            }
+        }
+    }
+
+    if decomp.total_in() != compressed.len() as u64 {
+        return Err(err("trailing garbage bytes after zlib stream".into()));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

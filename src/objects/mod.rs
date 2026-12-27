@@ -126,6 +126,15 @@ impl RawObject {
             oid: oid_str.clone(),
             reason: format!("unknown object type '{kind_str}'"),
         })?;
+        if len_str.is_empty()
+            || !len_str.bytes().all(|b| b.is_ascii_digit())
+            || (len_str.len() > 1 && len_str.starts_with('0'))
+        {
+            return Err(MiniGitError::CorruptObject {
+                oid: oid_str,
+                reason: format!("non-canonical object length '{len_str}'"),
+            });
+        }
         let declared_len: usize = len_str.parse().map_err(|_| MiniGitError::CorruptObject {
             oid: oid_str.clone(),
             reason: format!("invalid object length '{len_str}'"),

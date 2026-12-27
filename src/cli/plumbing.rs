@@ -83,7 +83,8 @@ pub fn ls_tree(cwd: &Path, rev: &str, recursive: bool) -> Result<()> {
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    print_tree_entries(&store, tree_oid, "", recursive, &mut out)?;
+    let mut active = std::collections::HashSet::new();
+    print_tree_entries(&store, tree_oid, "", recursive, 0, &mut active, &mut out)?;
     Ok(())
 }
 
@@ -92,37 +93,55 @@ fn print_tree_entries(
     tree_oid: Oid,
     prefix: &str,
     recursive: bool,
+    depth: usize,
+    active: &mut std::collections::HashSet<Oid>,
     out: &mut impl Write,
 ) -> Result<()> {
-    let raw = store.read_object(tree_oid)?;
-    if raw.kind != ObjectKind::Tree {
+    if depth > crate::objects::tree::MAX_TREE_DEPTH {
         return Err(MiniGitError::InvalidTree(format!(
-            "object {} is {}, expected tree",
-            tree_oid.to_hex(),
-            raw.kind
+            "tree nesting depth exceeded {}",
+            crate::objects::tree::MAX_TREE_DEPTH
         )));
     }
-    let tree = Tree::parse(&raw.body)?;
-    for entry in tree.entries {
-        let full = if prefix.is_empty() {
-            entry.name_lossy().into_owned()
-        } else {
-            format!("{prefix}/{}", entry.name_lossy())
-        };
-        if recursive && entry.mode.is_dir() {
-            print_tree_entries(store, entry.oid, &full, true, out)?;
-        } else {
-            writeln!(
-                out,
-                "{} {} {}\t{}",
-                entry.mode.as_padded_octal_str(),
-                entry.mode.object_kind().as_str(),
-                entry.oid.to_hex(),
-                full
-            )?;
-        }
+    if !active.insert(tree_oid) {
+        return Err(MiniGitError::InvalidTree(format!(
+            "cyclic tree reference detected at {}",
+            tree_oid.to_hex()
+        )));
     }
-    Ok(())
+    let res = (|| {
+        let raw = store.read_object(tree_oid)?;
+        if raw.kind != ObjectKind::Tree {
+            return Err(MiniGitError::InvalidTree(format!(
+                "object {} is {}, expected tree",
+                tree_oid.to_hex(),
+                raw.kind
+            )));
+        }
+        let tree = Tree::parse(&raw.body)?;
+        for entry in tree.entries {
+            let full = if prefix.is_empty() {
+                entry.name_lossy().into_owned()
+            } else {
+                format!("{prefix}/{}", entry.name_lossy())
+            };
+            if recursive && entry.mode.is_dir() {
+                print_tree_entries(store, entry.oid, &full, true, depth + 1, active, out)?;
+            } else {
+                writeln!(
+                    out,
+                    "{} {} {}\t{}",
+                    entry.mode.as_padded_octal_str(),
+                    entry.mode.object_kind().as_str(),
+                    entry.oid.to_hex(),
+                    full
+                )?;
+            }
+        }
+        Ok(())
+    })();
+    active.remove(&tree_oid);
+    res
 }
 
 pub fn write_tree(cwd: &Path) -> Result<()> {
@@ -149,27 +168,13 @@ pub fn commit_tree(
 ) -> Result<()> {
     let repo = Repository::discover(cwd)?;
     let store = ObjectStore::new(repo.objects_dir());
-    let tree_oid = store.resolve_prefix(tree_rev)?;
-    let tree_raw = store.read_object(tree_oid)?;
-    if tree_raw.kind != ObjectKind::Tree {
-        return Err(MiniGitError::InvalidCommit(format!(
-            "object {} is {}, expected tree",
-            tree_oid.to_hex(),
-            tree_raw.kind
-        )));
-    }
+    let tree_raw_oid = crate::revparse::revparse(&repo, &store, tree_rev)?;
+    let tree_oid = crate::revparse::peel_to_tree(&store, tree_raw_oid)?;
 
     let mut parents = Vec::with_capacity(parents_rev.len());
     for p in parents_rev {
-        let p_oid = store.resolve_prefix(p)?;
-        let p_raw = store.read_object(p_oid)?;
-        if p_raw.kind != ObjectKind::Commit {
-            return Err(MiniGitError::InvalidCommit(format!(
-                "parent {} is {}, expected commit",
-                p_oid.to_hex(),
-                p_raw.kind
-            )));
-        }
+        let p_raw_oid = crate::revparse::revparse(&repo, &store, p)?;
+        let p_oid = crate::revparse::peel_to_commit(&store, p_raw_oid)?;
         parents.push(p_oid);
     }
 

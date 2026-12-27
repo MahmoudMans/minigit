@@ -219,7 +219,7 @@ impl Index {
         let entry_count = read_be_u32(payload, 8)? as usize;
 
         let mut pos = HEADER_LEN;
-        let mut entries = Vec::with_capacity(entry_count.min(1024));
+        let mut entries: Vec<IndexEntry> = Vec::with_capacity(entry_count.min(1024));
 
         for _ in 0..entry_count {
             let entry_start = pos;
@@ -259,6 +259,16 @@ impl Index {
                 .iter()
                 .position(|&b| b == 0)
                 .ok_or_else(|| MiniGitError::CorruptIndex("unterminated entry path".into()))?;
+            if path_len == 0 {
+                return Err(MiniGitError::CorruptIndex("empty index entry path".into()));
+            }
+            let expected_len_hint = path_len.min(usize::from(PATH_LEN_MASK));
+            if usize::from(flags & PATH_LEN_MASK) != expected_len_hint {
+                return Err(MiniGitError::CorruptIndex(format!(
+                    "entry flags path length hint ({}) does not match actual ({expected_len_hint})",
+                    flags & PATH_LEN_MASK
+                )));
+            }
             let path = after_fixed
                 .get(..path_len)
                 .ok_or_else(|| MiniGitError::CorruptIndex("truncated entry path bytes".into()))?
@@ -281,7 +291,7 @@ impl Index {
                 ));
             }
 
-            entries.push(IndexEntry {
+            let entry = IndexEntry {
                 ctime_sec,
                 ctime_nsec,
                 mtime_sec,
@@ -295,7 +305,19 @@ impl Index {
                 oid,
                 flags,
                 path,
-            });
+            };
+            if let Some(prev) = entries.last() {
+                let ord = prev
+                    .path
+                    .cmp(&entry.path)
+                    .then_with(|| prev.stage().cmp(&entry.stage()));
+                if ord != std::cmp::Ordering::Less {
+                    return Err(MiniGitError::CorruptIndex(
+                        "index entries are not strictly sorted by (path, stage)".into(),
+                    ));
+                }
+            }
+            entries.push(entry);
             pos = next_pos;
         }
 
@@ -347,11 +369,24 @@ impl Index {
         out.extend_from_slice(&INDEX_VERSION.to_be_bytes());
         out.extend_from_slice(&entry_count.to_be_bytes());
 
-        for entry in &sorted {
+        for (i, entry) in sorted.iter().enumerate() {
+            if entry.path.is_empty() {
+                return Err(MiniGitError::CorruptIndex(
+                    "index entry path cannot be empty".into(),
+                ));
+            }
             if entry.path.contains(&0) {
                 return Err(MiniGitError::CorruptIndex(
                     "index entry path contains NUL byte".into(),
                 ));
+            }
+            if i > 0 {
+                let prev = &sorted[i - 1];
+                if prev.path == entry.path && prev.stage() == entry.stage() {
+                    return Err(MiniGitError::CorruptIndex(
+                        "duplicate (path, stage) entry in index".into(),
+                    ));
+                }
             }
             out.extend_from_slice(&entry.ctime_sec.to_be_bytes());
             out.extend_from_slice(&entry.ctime_nsec.to_be_bytes());
@@ -398,10 +433,31 @@ impl Index {
         self.sort();
     }
 
-    /// Replace all stages (0..=3) for `path` with a single stage-0 entry.
+    /// Replace all stages (0..=3) for `path` — and any conflicting directory/file paths —
+    /// with a single stage-0 entry.
     pub fn set_resolved(&mut self, mut entry: IndexEntry) {
         entry.set_stage(0);
-        self.entries.retain(|e| e.path != entry.path);
+        let new_path = entry.path.clone();
+        self.entries.retain(|e| {
+            if e.path == new_path {
+                return false;
+            }
+            // Evict child entries if `new_path` was previously a directory (e.g. `foo/bar`).
+            if e.path.len() > new_path.len()
+                && e.path.starts_with(&new_path)
+                && e.path.get(new_path.len()) == Some(&b'/')
+            {
+                return false;
+            }
+            // Evict parent file entry if `new_path` sits beneath it (e.g. `foo` vs `foo/bar`).
+            if new_path.len() > e.path.len()
+                && new_path.starts_with(&e.path)
+                && new_path.get(e.path.len()) == Some(&b'/')
+            {
+                return false;
+            }
+            true
+        });
         self.entries.push(entry);
         self.sort();
     }

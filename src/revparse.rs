@@ -153,6 +153,9 @@ fn split_modifiers(spec: &str) -> Result<(&str, Vec<Modifier>)> {
 
     while pos < bytes.len() {
         let op = bytes[pos];
+        if !matches!(op, b'^' | b'~') {
+            return Err(MiniGitError::InvalidRevision(spec.to_string()));
+        }
         pos += 1;
         let num_start = pos;
         while pos < bytes.len() && bytes[pos].is_ascii_digit() {

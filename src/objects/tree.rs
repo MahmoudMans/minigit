@@ -158,7 +158,10 @@ impl Tree {
     }
 
     pub fn parse(body: &[u8]) -> Result<Self> {
-        let mut entries = Vec::new();
+        use std::collections::HashSet;
+
+        let mut entries: Vec<TreeEntry> = Vec::new();
+        let mut seen_names: HashSet<Vec<u8>> = HashSet::new();
         let mut pos = 0usize;
 
         while pos < body.len() {
@@ -188,10 +191,21 @@ impl Tree {
             let name = after_space
                 .get(..nul_rel)
                 .ok_or_else(|| MiniGitError::InvalidTree("truncated entry name".into()))?;
-            if name.is_empty() || name.contains(&b'/') {
+            if name.is_empty()
+                || name.contains(&b'/')
+                || name == b"."
+                || name == b".."
+                || name.eq_ignore_ascii_case(b".git")
+            {
                 return Err(MiniGitError::InvalidTree(
-                    "tree entry name must be non-empty and contain no '/'".into(),
+                    "invalid tree entry name (empty, '/', '.', '..', or '.git')".into(),
                 ));
+            }
+            if !seen_names.insert(name.to_vec()) {
+                return Err(MiniGitError::InvalidTree(format!(
+                    "duplicate tree entry name '{}'",
+                    String::from_utf8_lossy(name)
+                )));
             }
 
             let oid_start = nul_rel
@@ -205,11 +219,19 @@ impl Tree {
                 .ok_or_else(|| MiniGitError::InvalidTree("truncated 20-byte entry SHA-1".into()))?;
             let oid = Oid::try_from_slice(oid_slice)?;
 
-            entries.push(TreeEntry {
+            let entry = TreeEntry {
                 mode,
                 name: name.to_vec(),
                 oid,
-            });
+            };
+            if let Some(prev) = entries.last() {
+                if cmp_tree_entries(prev, &entry) != Ordering::Less {
+                    return Err(MiniGitError::InvalidTree(
+                        "tree entries are not in canonical sorted order".into(),
+                    ));
+                }
+            }
+            entries.push(entry);
 
             pos = pos
                 .checked_add(name_start)
@@ -247,6 +269,11 @@ impl DirNode {
             if self.dirs.contains_key(*first) {
                 return Err(MiniGitError::InvalidTree(format!(
                     "path conflict between file and directory '{first}'"
+                )));
+            }
+            if self.files.contains_key(*first) {
+                return Err(MiniGitError::InvalidTree(format!(
+                    "duplicate file entry '{first}' in tree builder"
                 )));
             }
             self.files.insert((*first).to_string(), (mode, oid));
@@ -294,19 +321,31 @@ pub fn build_tree_from_flat_entries(
                 "flat tree builder expects leaf entries, got directory '{path}'"
             )));
         }
-        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == ".." || p.eq_ignore_ascii_case(".git"))
+        {
+            return Err(MiniGitError::InvalidTree(format!(
+                "invalid path component in tree entry '{path}'"
+            )));
+        }
         root.insert(&parts, *mode, *oid)?;
     }
     root.write(store)
 }
+
+pub const MAX_TREE_DEPTH: usize = 4_096;
 
 /// Recursively flatten a tree object into `path -> (mode, oid)` for all non-directory entries.
 pub fn flatten_tree(
     store: &ObjectStore,
     tree_oid: Oid,
 ) -> Result<BTreeMap<String, (TreeMode, Oid)>> {
+    use std::collections::HashSet;
     let mut out = BTreeMap::new();
-    flatten_tree_rec(store, tree_oid, "", &mut out)?;
+    let mut active = HashSet::new();
+    flatten_tree_rec(store, tree_oid, "", 0, &mut active, &mut out)?;
     Ok(out)
 }
 
@@ -314,32 +353,49 @@ fn flatten_tree_rec(
     store: &ObjectStore,
     tree_oid: Oid,
     prefix: &str,
+    depth: usize,
+    active: &mut std::collections::HashSet<Oid>,
     out: &mut BTreeMap<String, (TreeMode, Oid)>,
 ) -> Result<()> {
-    let raw = store.read_object(tree_oid)?;
-    if raw.kind != ObjectKind::Tree {
+    if depth > MAX_TREE_DEPTH {
         return Err(MiniGitError::InvalidTree(format!(
-            "object {} is {}, expected tree",
-            tree_oid.to_hex(),
-            raw.kind
+            "tree nesting depth exceeded {MAX_TREE_DEPTH}"
         )));
     }
-    let tree = Tree::parse(&raw.body)?;
-    for entry in tree.entries {
-        let name = std::str::from_utf8(&entry.name)
-            .map_err(|_| MiniGitError::InvalidTree("non-UTF-8 tree entry name".into()))?;
-        let full = if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        if entry.mode.is_dir() {
-            flatten_tree_rec(store, entry.oid, &full, out)?;
-        } else {
-            out.insert(full, (entry.mode, entry.oid));
-        }
+    if !active.insert(tree_oid) {
+        return Err(MiniGitError::InvalidTree(format!(
+            "cyclic tree reference detected at {}",
+            tree_oid.to_hex()
+        )));
     }
-    Ok(())
+    let res = (|| {
+        let raw = store.read_object(tree_oid)?;
+        if raw.kind != ObjectKind::Tree {
+            return Err(MiniGitError::InvalidTree(format!(
+                "object {} is {}, expected tree",
+                tree_oid.to_hex(),
+                raw.kind
+            )));
+        }
+        let tree = Tree::parse(&raw.body)?;
+        for entry in tree.entries {
+            let name = std::str::from_utf8(&entry.name)
+                .map_err(|_| MiniGitError::InvalidTree("non-UTF-8 tree entry name".into()))?;
+            let full = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if entry.mode.is_dir() {
+                flatten_tree_rec(store, entry.oid, &full, depth + 1, active, out)?;
+            } else {
+                out.insert(full, (entry.mode, entry.oid));
+            }
+        }
+        Ok(())
+    })();
+    active.remove(&tree_oid);
+    res
 }
 
 #[cfg(test)]
@@ -364,7 +420,6 @@ mod tests {
             TreeEntry::new(TreeMode::Directory, "foo", oid),
             TreeEntry::new(TreeMode::Regular, "foo.txt", oid),
             TreeEntry::new(TreeMode::Regular, "foo-bar", oid),
-            TreeEntry::new(TreeMode::Regular, "foo", oid),
         ]);
         let names: Vec<(&str, &str)> = tree
             .entries
@@ -377,11 +432,9 @@ mod tests {
             })
             .collect();
         // '-' (0x2D) < '.' (0x2E) < '/' (0x2F, virtual on dir "foo") < '0' (0x30) < '_' (0x5F)
-        // And regular "foo" (shorter) < "foo-bar" < "foo.txt" < dir "foo/" < "foo0" < "foo_bar"
         assert_eq!(
             names,
             vec![
-                ("100644", "foo"),
                 ("100644", "foo-bar"),
                 ("100644", "foo.txt"),
                 ("40000", "foo"),
@@ -389,6 +442,39 @@ mod tests {
                 ("100644", "foo_bar"),
             ]
         );
+        let serialized = tree.serialize();
+        assert_eq!(Tree::parse(&serialized).expect("parse sorted"), tree);
+
+        // Verify strict comparator order between regular "foo" and directory "foo/".
+        let file_foo = TreeEntry::new(TreeMode::Regular, "foo", oid);
+        let dir_foo = TreeEntry::new(TreeMode::Directory, "foo", oid);
+        assert_eq!(cmp_tree_entries(&file_foo, &dir_foo), Ordering::Less);
+        assert_eq!(cmp_tree_entries(&dir_foo, &file_foo), Ordering::Greater);
+    }
+
+    #[test]
+    fn parse_rejects_unsorted_duplicates_and_dangerous_names() {
+        let oid = Oid::ZERO;
+        let entry = |mode: &str, name: &str| {
+            let mut v = format!("{mode} {name}\0").into_bytes();
+            v.extend_from_slice(oid.as_bytes());
+            v
+        };
+        for bad_name in [".", "..", ".git", ".GIT", "a/b", ""] {
+            assert!(
+                Tree::parse(&entry("100644", bad_name)).is_err(),
+                "{bad_name}"
+            );
+        }
+        // Unsorted
+        let mut unsorted = entry("100644", "b");
+        unsorted.extend_from_slice(&entry("100644", "a"));
+        assert!(Tree::parse(&unsorted).is_err());
+        // Duplicate file + dir with same name
+        let mut dup = entry("100644", "foo");
+        dup.extend_from_slice(&entry("100644", "foo-bar"));
+        dup.extend_from_slice(&entry("40000", "foo"));
+        assert!(Tree::parse(&dup).is_err());
     }
 
     #[test]
