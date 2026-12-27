@@ -115,11 +115,7 @@ impl IndexEntry {
         } else {
             TreeMode::Regular.as_u32()
         };
-        let meta_size = if meta.file_type().is_symlink() {
-            self.file_size
-        } else {
-            meta.size() as u32
-        };
+        let meta_size = meta.size() as u32;
         self.ctime_sec == meta.ctime() as u32
             && self.ctime_nsec == meta.ctime_nsec() as u32
             && self.mtime_sec == meta.mtime() as u32

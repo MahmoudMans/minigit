@@ -18,6 +18,9 @@ const PACK_TRAILER_LEN: usize = 20;
 const OBJ_OFS_DELTA: u8 = 6;
 const OBJ_REF_DELTA: u8 = 7;
 
+pub(crate) type DepthFallback<'a> =
+    dyn Fn(Oid, usize, &mut Vec<Oid>) -> Result<Option<(RawObject, usize)>> + 'a;
+
 /// Metadata reported for each entry by `PackFile::verify`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyEntry {
@@ -199,12 +202,49 @@ impl PackFile {
         oid: Oid,
         fallback: Option<&dyn Fn(Oid) -> Result<Option<RawObject>>>,
     ) -> Result<Option<RawObject>> {
+        let mut visiting_oids = Vec::new();
+        let wrapped = fallback.map(|f| {
+            move |base_oid: Oid, _next_depth: usize, _v_oids: &mut Vec<Oid>| {
+                f(base_oid).map(|opt| opt.map(|raw| (raw, 0usize)))
+            }
+        });
+        let fb_ref: Option<&DepthFallback<'_>> = wrapped.as_ref().map(|c| c as &DepthFallback<'_>);
+        Ok(self
+            .read_object_with_depth_fallback(oid, 0, &mut visiting_oids, fb_ref)?
+            .map(|(raw, _)| raw))
+    }
+
+    pub(crate) fn read_object_with_depth_fallback(
+        &self,
+        oid: Oid,
+        depth: usize,
+        visiting_oids: &mut Vec<Oid>,
+        fallback: Option<&DepthFallback<'_>>,
+    ) -> Result<Option<(RawObject, usize)>> {
         let Some(entry) = self.idx.lookup(oid) else {
             return Ok(None);
         };
+        if depth > MAX_DELTA_DEPTH {
+            return Err(MiniGitError::DeltaDepthExceeded(MAX_DELTA_DEPTH));
+        }
+        if visiting_oids.contains(&oid) {
+            return Err(MiniGitError::CorruptPack(format!(
+                "cyclic cross-pack REF_DELTA detected at {}",
+                oid.to_hex()
+            )));
+        }
+        visiting_oids.push(oid);
         let mut visiting = Vec::new();
-        let (raw, _, _, _) =
-            self.decode_at_offset(entry.offset, 0, &mut visiting, fallback, None)?;
+        let res = self.decode_at_offset(
+            entry.offset,
+            depth,
+            &mut visiting,
+            visiting_oids,
+            fallback,
+            None,
+        );
+        visiting_oids.pop();
+        let (raw, _, own_depth, _) = res?;
         let actual = raw.oid();
         if actual != oid {
             return Err(MiniGitError::CorruptPack(format!(
@@ -213,7 +253,10 @@ impl PackFile {
                 actual.to_hex()
             )));
         }
-        Ok(Some(raw))
+        if depth.saturating_add(own_depth) > MAX_DELTA_DEPTH {
+            return Err(MiniGitError::DeltaDepthExceeded(MAX_DELTA_DEPTH));
+        }
+        Ok(Some((raw, own_depth)))
     }
 
     pub fn find_by_prefix(&self, prefix: &str) -> Vec<Oid> {
@@ -239,8 +282,15 @@ impl PackFile {
 
         for entry in self.idx.entries() {
             let mut visiting = Vec::new();
-            let (raw, raw_end, depth, base_oid) =
-                self.decode_at_offset(entry.offset, 0, &mut visiting, None, Some(&valid_offsets))?;
+            let mut visiting_oids = Vec::new();
+            let (raw, raw_end, depth, base_oid) = self.decode_at_offset(
+                entry.offset,
+                0,
+                &mut visiting,
+                &mut visiting_oids,
+                None,
+                Some(&valid_offsets),
+            )?;
             let start_u = usize::try_from(entry.offset)
                 .map_err(|_| MiniGitError::CorruptPack("entry offset overflow".into()))?;
             let (_, entry_size, _) = parse_entry_header(&self.data, start_u)?;
@@ -315,7 +365,8 @@ impl PackFile {
         offset: u64,
         depth: usize,
         visiting: &mut Vec<u64>,
-        fallback: Option<&dyn Fn(Oid) -> Result<Option<RawObject>>>,
+        visiting_oids: &mut Vec<Oid>,
+        fallback: Option<&DepthFallback<'_>>,
         valid_offsets: Option<&HashSet<u64>>,
     ) -> Result<(RawObject, usize, usize, Option<Oid>)> {
         if visiting.contains(&offset) {
@@ -338,7 +389,14 @@ impl PackFile {
         }
 
         visiting.push(offset);
-        let res = self.decode_at_offset_inner(offset, depth, visiting, fallback, valid_offsets);
+        let res = self.decode_at_offset_inner(
+            offset,
+            depth,
+            visiting,
+            visiting_oids,
+            fallback,
+            valid_offsets,
+        );
         visiting.pop();
         res
     }
@@ -348,7 +406,8 @@ impl PackFile {
         offset: u64,
         depth: usize,
         visiting: &mut Vec<u64>,
-        fallback: Option<&dyn Fn(Oid) -> Result<Option<RawObject>>>,
+        visiting_oids: &mut Vec<Oid>,
+        fallback: Option<&DepthFallback<'_>>,
         valid_offsets: Option<&HashSet<u64>>,
     ) -> Result<(RawObject, usize, usize, Option<Oid>)> {
         let body_end = self
@@ -414,11 +473,13 @@ impl PackFile {
                     base_offset,
                     depth + 1,
                     visiting,
+                    visiting_oids,
                     fallback,
                     valid_offsets,
                 )?;
                 let own_depth = base_depth.saturating_add(1);
-                if own_depth > MAX_DELTA_DEPTH {
+                if own_depth > MAX_DELTA_DEPTH || depth.saturating_add(own_depth) > MAX_DELTA_DEPTH
+                {
                     return Err(MiniGitError::DeltaDepthExceeded(MAX_DELTA_DEPTH));
                 }
                 let reconstructed = apply_delta(&base_raw.body, &delta_bytes)?;
@@ -454,13 +515,14 @@ impl PackFile {
                         base_entry.offset,
                         depth + 1,
                         visiting,
+                        visiting_oids,
                         fallback,
                         valid_offsets,
                     )?;
                     (br, bd)
                 } else if let Some(resolve) = fallback {
-                    match resolve(base_oid)? {
-                        Some(br) => (br, 0),
+                    match resolve(base_oid, depth + 1, visiting_oids)? {
+                        Some((br, bd)) => (br, bd),
                         None => {
                             return Err(MiniGitError::CorruptPack(format!(
                                 "REF_DELTA base object {} not found",
@@ -475,7 +537,8 @@ impl PackFile {
                     )));
                 };
                 let own_depth = base_depth.saturating_add(1);
-                if own_depth > MAX_DELTA_DEPTH {
+                if own_depth > MAX_DELTA_DEPTH || depth.saturating_add(own_depth) > MAX_DELTA_DEPTH
+                {
                     return Err(MiniGitError::DeltaDepthExceeded(MAX_DELTA_DEPTH));
                 }
                 let reconstructed = apply_delta(&base_raw.body, &delta_bytes)?;

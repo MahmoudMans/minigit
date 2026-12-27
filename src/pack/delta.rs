@@ -198,16 +198,19 @@ pub fn create_delta(source: &[u8], target: &[u8]) -> Vec<u8> {
         return out;
     }
 
-    // Index non-overlapping 16-byte blocks in `source`.
+    // Index 16-byte blocks across the full `source` using adaptive stride when > 1 MiB.
     let mut index: HashMap<u64, usize> = HashMap::new();
     let max_entries = 65_536usize;
+    let max_span = max_entries * DELTA_BLOCK_LEN;
+    let stride_blocks = source.len().div_ceil(max_span).max(1);
+    let step = stride_blocks * DELTA_BLOCK_LEN;
     let mut s_pos = 0usize;
     while s_pos + DELTA_BLOCK_LEN <= source.len() && index.len() < max_entries {
         if let Some(block) = source.get(s_pos..s_pos + DELTA_BLOCK_LEN) {
             let h = fnv1a_64(block);
             index.entry(h).or_insert(s_pos);
         }
-        s_pos += DELTA_BLOCK_LEN;
+        s_pos = s_pos.saturating_add(step);
     }
 
     let mut pending_insert: Vec<u8> = Vec::new();

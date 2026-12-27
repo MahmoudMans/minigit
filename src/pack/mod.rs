@@ -62,7 +62,10 @@ impl PackSet {
         oid: Oid,
         loose: Option<&dyn Fn(Oid) -> Result<Option<RawObject>>>,
     ) -> Result<Option<RawObject>> {
-        self.read_object_inner(oid, loose, 0)
+        let mut visiting_oids = Vec::new();
+        Ok(self
+            .read_object_inner(oid, loose, 0, &mut visiting_oids)?
+            .map(|(raw, _)| raw))
     }
 
     fn read_object_inner(
@@ -70,31 +73,40 @@ impl PackSet {
         oid: Oid,
         loose: Option<&dyn Fn(Oid) -> Result<Option<RawObject>>>,
         depth: usize,
-    ) -> Result<Option<RawObject>> {
+        visiting_oids: &mut Vec<Oid>,
+    ) -> Result<Option<(RawObject, usize)>> {
         if depth > MAX_DELTA_DEPTH {
             return Err(crate::error::MiniGitError::DeltaDepthExceeded(
                 MAX_DELTA_DEPTH,
             ));
         }
+        if visiting_oids.contains(&oid) {
+            return Err(crate::error::MiniGitError::CorruptPack(format!(
+                "cyclic cross-pack REF_DELTA detected at {}",
+                oid.to_hex()
+            )));
+        }
         for (i, pack) in self.packs.iter().enumerate() {
             if !pack.contains(oid) {
                 continue;
             }
-            let fallback = |base_oid: Oid| -> Result<Option<RawObject>> {
+            let fallback = |base_oid: Oid, next_depth: usize, v_oids: &mut Vec<Oid>| {
                 if let Some(loose_fn) = loose {
                     if let Some(obj) = loose_fn(base_oid)? {
-                        return Ok(Some(obj));
+                        return Ok(Some((obj, 0)));
                     }
                 }
                 for (j, other) in self.packs.iter().enumerate() {
                     if j != i && other.contains(base_oid) {
-                        return self.read_object_inner(base_oid, loose, depth + 1);
+                        return self.read_object_inner(base_oid, loose, next_depth, v_oids);
                     }
                 }
                 Ok(None)
             };
-            if let Some(obj) = pack.read_object_with_fallback(oid, Some(&fallback))? {
-                return Ok(Some(obj));
+            if let Some(res) =
+                pack.read_object_with_depth_fallback(oid, depth, visiting_oids, Some(&fallback))?
+            {
+                return Ok(Some(res));
             }
         }
         Ok(None)

@@ -125,6 +125,11 @@ impl PackIndex {
             ));
         }
         let num_offs64 = offs64_bytes / 8;
+        if num_offs64 > count {
+            return Err(MiniGitError::CorruptPackIndex(
+                "64-bit offset table exceeds entry count".into(),
+            ));
+        }
 
         let pack_sha1 =
             Oid::try_from_slice(data.get(pack_sha_start..idx_body_end).ok_or_else(|| {
@@ -134,6 +139,7 @@ impl PackIndex {
 
         let mut entries = Vec::with_capacity(count.min(4096));
         let mut last_oid: Option<Oid> = None;
+        let mut used_offs64 = vec![false; num_offs64];
 
         for i in 0..count {
             let oid_pos = oids_start + i * 20;
@@ -155,17 +161,29 @@ impl PackIndex {
             let raw_off = read_be_u32(data, offs32_start + i * 4)?;
             let offset = if raw_off & OFFSET_64_FLAG != 0 {
                 let ext_idx = (raw_off & !OFFSET_64_FLAG) as usize;
-                if ext_idx >= num_offs64 {
-                    return Err(MiniGitError::CorruptPackIndex(format!(
+                let used = used_offs64.get_mut(ext_idx).ok_or_else(|| {
+                    MiniGitError::CorruptPackIndex(format!(
                         "64-bit offset index {ext_idx} out of bounds ({num_offs64})"
+                    ))
+                })?;
+                if *used {
+                    return Err(MiniGitError::CorruptPackIndex(format!(
+                        "duplicate 64-bit offset index {ext_idx}"
                     )));
                 }
+                *used = true;
                 read_be_u64(data, offs64_start + ext_idx * 8)?
             } else {
                 u64::from(raw_off)
             };
 
             entries.push(IdxEntry { oid, crc32, offset });
+        }
+
+        if used_offs64.iter().any(|&u| !u) {
+            return Err(MiniGitError::CorruptPackIndex(
+                "unused entries in 64-bit offset table".into(),
+            ));
         }
 
         // Cross-check fanout counts against parsed first bytes.
